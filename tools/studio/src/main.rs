@@ -23,7 +23,7 @@ const CLIP_SECONDS: f64 = 6.0;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|a| ["video", "photo", "preview"].contains(&a.as_str())) {
+    if args.first().is_some_and(|a| ["video", "photo", "preview", "calibration"].contains(&a.as_str())) {
         std::process::exit(match cli(&args) {
             Ok(()) => 0,
             Err(e) => {
@@ -52,8 +52,9 @@ fn main() -> eframe::Result {
 
 /// Scripted use with default settings, and for checking the output against the Python tools:
 ///   inkframe-studio video IN OUT.ibv [fps] [bits]
-///   inkframe-studio photo IN OUT.jpg
+///   inkframe-studio photo IN OUT.jpg [gray]   (and OUT.png, exactly as the preview, four grays with gray)
 ///   inkframe-studio preview IN.jpg OUT.png [gray]   (what the board shows for a card photo)
+///   inkframe-studio calibration OUT.jpg   (the gray calibration photo, and OUT.png exactly)
 fn cli(args: &[String]) -> Result<(), String> {
     match args {
         [kind, input, output, rest @ ..] if kind == "video" => {
@@ -71,9 +72,11 @@ fn cli(args: &[String]) -> Result<(), String> {
             eprintln!("{} frames, {:.1} MB, pixels changing per frame {:.1}%", r.frames, r.bytes as f64 / 1e6, r.churn);
             Ok(())
         }
-        [kind, input, output] if kind == "photo" => {
+        [kind, input, output, rest @ ..] if kind == "photo" => {
             let p = photo::load(Path::new(input))?;
-            std::fs::write(output, photo::encode_jpeg(&p.compose(&PhotoSettings::default()))).map_err(|e| e.to_string())
+            let jpeg = photo::encode_jpeg(&p.compose(&PhotoSettings::default()));
+            let png = photo::encode_exact_png(&photo::board_shades(&jpeg, rest.first().is_some_and(|g| g == "gray"), &Panel::default()));
+            std::fs::write(output, jpeg).and_then(|_| std::fs::write(Path::new(output).with_extension("png"), png)).map_err(|e| e.to_string())
         }
         [kind, input, output, rest @ ..] if kind == "preview" => {
             let jpeg = std::fs::read(input).map_err(|e| e.to_string())?;
@@ -83,7 +86,18 @@ fn cli(args: &[String]) -> Result<(), String> {
             let img = image::RgbImage::from_raw(PANEL as u32, PANEL as u32, rgb).unwrap();
             image::imageops::resize(&img, 600, 600, image::imageops::FilterType::Nearest).save(output).map_err(|e| e.to_string())
         }
-        _ => Err("usage: inkframe-studio [video IN OUT.ibv [fps] [bits] | photo IN OUT.jpg | preview IN.jpg OUT.png [gray] | FILES...]".into()),
+        [kind, output] if kind == "calibration" => {
+            std::fs::write(Path::new(output).with_extension("png"), photo::calibration_png(&Panel::default())).map_err(|e| e.to_string())?;
+            let panel = Panel::default();
+            let jpeg = photo::calibration_jpeg(&panel);
+            let c = photo::calibration(&panel);
+            let codes = photo::board_codes(&jpeg, &panel);
+            let checked = c.expect.iter().filter(|&&e| e != 255).count();
+            let wrong = c.expect.iter().zip(&codes).filter(|(&e, &k)| e != 255 && e != k).count();
+            eprintln!("{wrong} of {checked} measured pixels differ from the plan after the board's processing");
+            std::fs::write(output, jpeg).map_err(|e| e.to_string())
+        }
+        _ => Err("usage: inkframe-studio [video IN OUT.ibv [fps] [bits] | photo IN OUT.jpg [gray] | preview IN.jpg OUT.png [gray] | calibration OUT.jpg | FILES...]".into()),
     }
 }
 
@@ -143,7 +157,7 @@ struct Job {
 }
 
 enum Work {
-    Photo(Vec<u8>),
+    Photo { jpeg: Vec<u8>, png: Vec<u8> },
     Video { input: PathBuf, source: Source, settings: VideoSettings, title: String },
 }
 
@@ -338,7 +352,11 @@ impl App {
             }
             used.push(target.clone());
             let work = match &item.kind {
-                Kind::Photo(p, s) => Work::Photo(photo::encode_jpeg(&p.compose(s))),
+                Kind::Photo(p, s) => {
+                    let jpeg = photo::encode_jpeg(&p.compose(s));
+                    let png = photo::encode_exact_png(&photo::board_shades(&jpeg, self.board_photo_gray, &self.panel));
+                    Work::Photo { jpeg, png }
+                }
                 Kind::Video(src, s) => Work::Video { input: item.path.clone(), source: src.clone(), settings: *s, title: stem },
                 Kind::Card(..) => unreachable!(),
             };
@@ -366,7 +384,16 @@ impl App {
                 }
                 report(job.id, Status::Working(0.0));
                 let result = std::fs::create_dir_all(job.target.parent().unwrap()).map_err(|e| e.to_string()).and_then(|_| match &job.work {
-                    Work::Photo(jpeg) => std::fs::write(&job.target, jpeg).map(|_| format!("{} KB", jpeg.len().div_ceil(1024))).map_err(|e| e.to_string()),
+                    Work::Photo { jpeg, png } => std::fs::write(&job.target, jpeg).map_err(|e| e.to_string()).and_then(|_| {
+                        // The exact PNG beside it, if the card has room; the board then shows the PNG.
+                        let twin = job.target.with_extension("png");
+                        let room = free_bytes(&job.target).is_none_or(|free| free > png.len() as u64 + (1 << 20));
+                        if !room {
+                            return Ok(format!("{} KB, no room for the exact PNG", jpeg.len().div_ceil(1024)));
+                        }
+                        std::fs::write(&twin, png).map_err(|e| e.to_string())?;
+                        Ok(format!("{} KB + exact PNG {} KB", jpeg.len().div_ceil(1024), png.len().div_ceil(1024)))
+                    }),
                     Work::Video { input, source, settings, title } => {
                         let total = settings.length.unwrap_or((source.duration - settings.start).max(1.0));
                         let mut last = Instant::now();
@@ -663,6 +690,16 @@ impl App {
         ui.separator();
         ui.collapsing("Panel grays", |ui| {
             ui.label(egui::RichText::new("How light the panel's two grays are, between black 0 and white 1. Measure yours with video_convert.py --calibrate (docs/video.md). The board's photo code uses 0.12 and 0.42.").small().weak());
+            if ui.add_enabled(self.output.is_some(), egui::Button::new("Put the calibration photo on the card")).on_hover_text("Saves /photos/00-calibration.png and .jpg; see calibration/README.md").clicked() {
+                let dir = self.output.as_ref().unwrap().join("photos");
+                let result = std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::fs::write(dir.join("00-calibration.jpg"), photo::calibration_jpeg(&Panel::default())))
+                    .and_then(|_| std::fs::write(dir.join("00-calibration.png"), photo::calibration_png(&Panel::default())));
+                self.message = match result {
+                    Ok(()) => "Saved 00-calibration.png (and .jpg) in the card's /photos. The board shows the PNG in four grays by itself.".into(),
+                    Err(e) => format!("Could not save the calibration photo: {e}"),
+                };
+            }
             changed |= slider(ui, &mut self.panel.dark, 0.02..=0.3, "Dark gray", "");
             changed |= slider(ui, &mut self.panel.light, 0.25..=0.7, "Light gray", "");
             if self.panel.light <= self.panel.dark + 0.05 {
@@ -762,7 +799,7 @@ impl App {
                     });
                 });
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("Saved as a 200×200 JPEG in /photos. The panel colours are approximate: paper is not white and ink is not black.").small().weak());
+                ui.label(egui::RichText::new("Saved in /photos as a 200×200 JPEG, plus a PNG of exactly this preview (in the mode chosen above), which the board shows instead of the JPEG. The panel colours are approximate: paper is not white and ink is not black.").small().weak());
             }
             Kind::Video(src, s) => {
                 let src = src.clone();
@@ -1001,4 +1038,23 @@ fn source_frame(img: &[f32], height: usize) -> ColorImage {
         rgb[((top + i / PANEL) * PANEL + i % PANEL) * 3..][..3].copy_from_slice(&[g, g, g]);
     }
     ColorImage::from_rgb([PANEL, PANEL], &rgb)
+}
+
+/// Free space on the card, where Windows can tell.
+#[cfg(windows)]
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+    }
+    let dir = path.parent().unwrap_or(path);
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_bytes(_: &Path) -> Option<u64> {
+    None
 }

@@ -3,6 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 python3 test_image.py
+python3 test_png.py
 python3 test_video_format.py
 python3 test_video_convert.py
 python3 test_video_pipeline.py

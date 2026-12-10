@@ -28,6 +28,9 @@ const char *image_status_text(image_status_t status)
     case IMAGE_OK: return "OK";
     case IMAGE_NO_MEMORY: return "OUT OF MEMORY";
     case IMAGE_UNSUPPORTED: return "PROGRESSIVE OR UNUSUAL JPEG";
+    case IMAGE_PNG_UNSUPPORTED: return "INTERLACED PNG";
+    case IMAGE_PNG_BAD: return "NOT A READABLE PNG";
+    case IMAGE_TOO_BIG: return "PICTURE TOO LARGE";
     default: return "NOT A READABLE JPEG";
     }
 }
@@ -194,6 +197,377 @@ done:
     big_free(d.pixels);
     big_free(pool);
     return status;
+}
+
+/* ---- PNG decode ---- */
+
+/* Inflate (RFC 1951), small rather than fast: a 200x200 picture is a few tens of kilobytes. */
+typedef struct {
+    const uint8_t *in;
+    size_t in_len, in_pos;
+    uint32_t bit_buf;
+    unsigned bit_count;
+    uint8_t *out;
+    size_t out_len, out_pos;
+    bool error;
+} inflater_t;
+
+typedef struct {
+    uint16_t count[16];  /* codes of each length */
+    uint16_t symbol[288]; /* symbols in canonical order */
+} huffman_t;
+
+static unsigned bits(inflater_t *s, unsigned n)
+{
+    uint32_t v = s->bit_buf;
+    while (s->bit_count < n) {
+        if (s->in_pos >= s->in_len) { s->error = true; return 0; }
+        v |= (uint32_t)s->in[s->in_pos++] << s->bit_count;
+        s->bit_count += 8;
+    }
+    s->bit_buf = v >> n;
+    s->bit_count -= n;
+    return v & ((1u << n) - 1);
+}
+
+/* Returns false for an over-subscribed set of lengths; an incomplete one decodes what it has. */
+static bool huffman_build(huffman_t *h, const uint8_t *length, unsigned n)
+{
+    uint16_t offset[16];
+    memset(h->count, 0, sizeof(h->count));
+    for (unsigned i = 0; i < n; ++i) h->count[length[i]]++;
+    int left = 1;
+    for (unsigned len = 1; len < 16; ++len) {
+        left = left * 2 - h->count[len];
+        if (left < 0) return false;
+    }
+    offset[1] = 0;
+    for (unsigned len = 1; len < 15; ++len) offset[len + 1] = offset[len] + h->count[len];
+    for (unsigned i = 0; i < n; ++i)
+        if (length[i]) h->symbol[offset[length[i]]++] = (uint16_t)i;
+    return true;
+}
+
+static int huffman_decode(inflater_t *s, const huffman_t *h)
+{
+    int code = 0, first = 0, index = 0;
+    for (unsigned len = 1; len < 16; ++len) {
+        code |= (int)bits(s, 1);
+        if (s->error) return -1;
+        const int count = h->count[len];
+        if (code - count < first) return h->symbol[index + (code - first)];
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+    }
+    return -1;
+}
+
+static const uint16_t length_base[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                                         35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const uint8_t length_extra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const uint16_t distance_base[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385,
+                                           513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+static const uint8_t distance_extra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+static bool inflate_codes(inflater_t *s, const huffman_t *lengths, const huffman_t *distances)
+{
+    for (;;) {
+        int symbol = huffman_decode(s, lengths);
+        if (symbol < 0) return false;
+        if (symbol < 256) {
+            if (s->out_pos >= s->out_len) return false;
+            s->out[s->out_pos++] = (uint8_t)symbol;
+        } else if (symbol == 256) {
+            return true;
+        } else {
+            symbol -= 257;
+            if (symbol >= 29) return false;
+            const size_t len = length_base[symbol] + bits(s, length_extra[symbol]);
+            const int d = huffman_decode(s, distances);
+            if (d < 0 || d >= 30) return false;
+            const size_t distance = distance_base[d] + bits(s, distance_extra[d]);
+            if (s->error || distance > s->out_pos || len > s->out_len - s->out_pos) return false;
+            for (size_t i = 0; i < len; ++i, ++s->out_pos) s->out[s->out_pos] = s->out[s->out_pos - distance];
+        }
+    }
+}
+
+static bool inflate_block_dynamic(inflater_t *s, huffman_t *lengths, huffman_t *distances)
+{
+    static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    uint8_t length[320];
+    const unsigned nlen = bits(s, 5) + 257, ndist = bits(s, 5) + 1, ncode = bits(s, 4) + 4;
+    if (s->error || nlen > 286 || ndist > 30) return false;
+    memset(length, 0, sizeof(length));
+    for (unsigned i = 0; i < ncode; ++i) length[order[i]] = (uint8_t)bits(s, 3);
+    if (!huffman_build(lengths, length, 19)) return false;
+    for (unsigned i = 0; i < nlen + ndist;) {
+        int symbol = huffman_decode(s, lengths);
+        if (symbol < 0) return false;
+        if (symbol < 16) { length[i++] = (uint8_t)symbol; continue; }
+        uint8_t value = 0;
+        unsigned repeat;
+        if (symbol == 16) {
+            if (i == 0) return false;
+            value = length[i - 1];
+            repeat = 3 + bits(s, 2);
+        } else {
+            repeat = symbol == 17 ? 3 + bits(s, 3) : 11 + bits(s, 7);
+        }
+        if (s->error || i + repeat > nlen + ndist) return false;
+        while (repeat--) length[i++] = value;
+    }
+    if (!length[256]) return false; /* no end-of-block code */
+    return huffman_build(lengths, length, nlen) && huffman_build(distances, length + nlen, ndist) &&
+           inflate_codes(s, lengths, distances);
+}
+
+static bool inflate_fixed(inflater_t *s, huffman_t *lengths, huffman_t *distances)
+{
+    uint8_t length[288];
+    unsigned i = 0;
+    for (; i < 144; ++i) length[i] = 8;
+    for (; i < 256; ++i) length[i] = 9;
+    for (; i < 280; ++i) length[i] = 7;
+    for (; i < 288; ++i) length[i] = 8;
+    huffman_build(lengths, length, 288);
+    for (i = 0; i < 30; ++i) length[i] = 5;
+    huffman_build(distances, length, 30);
+    return inflate_codes(s, lengths, distances);
+}
+
+/* A zlib stream, as PNG keeps it; true when it filled the output exactly. */
+static bool zlib_inflate(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_len)
+{
+    if (in_len < 2 || (in[0] & 0x0f) != 8 || (in[0] << 8 | in[1]) % 31 || in[1] & 0x20) return false;
+    huffman_t *codes = fast_alloc(2 * sizeof(huffman_t));
+    if (!codes) return false;
+    inflater_t s = {.in = in, .in_len = in_len, .in_pos = 2, .out = out, .out_len = out_len};
+    bool last = false, ok = true;
+    while (ok && !last) {
+        last = bits(&s, 1);
+        const unsigned type = bits(&s, 2);
+        if (s.error) { ok = false; break; }
+        if (type == 0) {
+            s.bit_buf = 0;
+            s.bit_count = 0; /* stored: the rest of this byte is padding */
+            if (s.in_len - s.in_pos < 4) { ok = false; break; }
+            const unsigned len = s.in[s.in_pos] | s.in[s.in_pos + 1] << 8;
+            const unsigned check = s.in[s.in_pos + 2] | s.in[s.in_pos + 3] << 8;
+            s.in_pos += 4;
+            if (len != (~check & 0xffffu) || len > s.in_len - s.in_pos || len > s.out_len - s.out_pos) { ok = false; break; }
+            memcpy(s.out + s.out_pos, s.in + s.in_pos, len);
+            s.in_pos += len;
+            s.out_pos += len;
+        } else if (type == 1) {
+            ok = inflate_fixed(&s, &codes[0], &codes[1]);
+        } else if (type == 2) {
+            ok = inflate_block_dynamic(&s, &codes[0], &codes[1]);
+        } else {
+            ok = false;
+        }
+    }
+    big_free(codes);
+    return ok && !s.error && s.out_pos == s.out_len;
+}
+
+static void unfilter_row(uint8_t *row, const uint8_t *prev, size_t n, unsigned bpp, unsigned filter)
+{
+    for (size_t i = 0; i < n; ++i) {
+        const int a = i >= bpp ? row[i - bpp] : 0, b = prev ? prev[i] : 0, c = prev && i >= bpp ? prev[i - bpp] : 0;
+        int add = 0;
+        switch (filter) {
+        case 1: add = a; break;
+        case 2: add = b; break;
+        case 3: add = (a + b) / 2; break;
+        case 4: {
+            const int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
+            add = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+            break;
+        }
+        default: break;
+        }
+        row[i] = (uint8_t)(row[i] + add);
+    }
+}
+
+#define PNG_MAX_COMPRESSED (2u << 20)
+#define PNG_MAX_RAW (3u << 20) /* about 1000x750 in colour; Studio's own PNGs are 10 KB */
+
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+/* One sample of a row at full precision. */
+static unsigned sample(const uint8_t *row, size_t index, unsigned depth)
+{
+    if (depth == 16) return row[index * 2] << 8 | row[index * 2 + 1];
+    if (depth == 8) return row[index];
+    const size_t bit = index * depth;
+    return row[bit / 8] >> (8 - depth - bit % 8) & ((1u << depth) - 1);
+}
+
+static uint8_t to8(unsigned v, unsigned depth)
+{
+    return depth == 16 ? (uint8_t)(v >> 8) : depth == 8 ? (uint8_t)v : (uint8_t)(v * 255 / ((1u << depth) - 1));
+}
+
+static uint8_t on_white(unsigned g, unsigned a) { return (uint8_t)((g * a + 255 * (255 - a) + 127) / 255); }
+
+image_status_t image_decode_png(image_read_t read, void *ctx, bool whole, uint8_t *gray, unsigned *width,
+                                unsigned *height)
+{
+    static const uint8_t signature[8] = {137, 'P', 'N', 'G', '\r', '\n', 26, '\n'};
+    uint8_t head[13], palette[256], palette_alpha[256];
+    unsigned w = 0, h = 0, depth = 0, type = 0, colors = 0;
+    int key[3] = {-1, -1, -1}; /* tRNS: the transparent gray or colour of types 0 and 2 */
+    memset(palette_alpha, 255, sizeof(palette_alpha));
+    uint8_t *data = NULL, *raw = NULL, *pixels = NULL;
+    size_t data_len = 0, data_cap = 0;
+    image_status_t status = IMAGE_PNG_BAD;
+    if (read(ctx, head, 8) != 8 || memcmp(head, signature, 8)) goto done;
+    for (bool first = true;; first = false) {
+        uint8_t chunk[8];
+        if (read(ctx, chunk, 8) != 8) goto done;
+        const uint32_t len = be32(chunk);
+        const char *name = (const char *)chunk + 4;
+        if (len > 0x7fffffffu || first != !memcmp(name, "IHDR", 4)) goto done;
+        if (!memcmp(name, "IHDR", 4)) {
+            if (len != 13 || read(ctx, head, 13) != 13) goto done;
+            w = be32(head);
+            h = be32(head + 4);
+            depth = head[8];
+            type = head[9];
+            const bool valid = (type == 0 && (depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16)) ||
+                               (type == 3 && (depth == 1 || depth == 2 || depth == 4 || depth == 8)) ||
+                               ((type == 2 || type == 4 || type == 6) && (depth == 8 || depth == 16));
+            if (!w || !h || !valid || head[10] || head[11] || head[12] > 1) goto done;
+            if (head[12]) { status = IMAGE_PNG_UNSUPPORTED; goto done; }
+            if ((uint64_t)w * h > MAX_DECODED) { status = IMAGE_TOO_BIG; goto done; }
+        } else if (!memcmp(name, "PLTE", 4)) {
+            uint8_t rgb[3];
+            if (len % 3 || len > 768) goto done;
+            colors = len / 3;
+            for (unsigned i = 0; i < colors; ++i) {
+                if (read(ctx, rgb, 3) != 3) goto done;
+                palette[i] = (uint8_t)((rgb[0] * 77 + rgb[1] * 150 + rgb[2] * 29 + 128) >> 8);
+            }
+        } else if (!memcmp(name, "tRNS", 4)) {
+            uint8_t t[256];
+            if (len > sizeof(t) || read(ctx, t, len) != len) goto done;
+            if (type == 3) memcpy(palette_alpha, t, len);
+            else if (type == 0 && len == 2) key[0] = t[0] << 8 | t[1];
+            else if (type == 2 && len == 6) for (unsigned i = 0; i < 3; ++i) key[i] = t[i * 2] << 8 | t[i * 2 + 1];
+        } else if (!memcmp(name, "IDAT", 4)) {
+            if (len > PNG_MAX_COMPRESSED - data_len) { status = IMAGE_TOO_BIG; goto done; }
+            if (data_len + len > data_cap) {
+                size_t cap = data_cap ? data_cap : 65536;
+                while (cap < data_len + len) cap *= 2;
+                uint8_t *grown = big_alloc(cap);
+                if (!grown) { status = IMAGE_NO_MEMORY; goto done; }
+                if (data_len) memcpy(grown, data, data_len);
+                big_free(data);
+                data = grown;
+                data_cap = cap;
+            }
+            if (read(ctx, data + data_len, len) != len) goto done;
+            data_len += len;
+        } else if (!memcmp(name, "IEND", 4)) {
+            break;
+        } else if (read(ctx, NULL, len) != len) {
+            goto done;
+        }
+        if (read(ctx, NULL, 4) != 4) goto done; /* CRC */
+    }
+    if (!data_len || (type == 3 && !colors)) goto done;
+    static const uint8_t channels_of[7] = {1, 0, 3, 1, 2, 0, 4};
+    const unsigned channels = channels_of[type], pixel_bits = channels * depth, bpp = (pixel_bits + 7) / 8;
+    const size_t stride = ((size_t)w * pixel_bits + 7) / 8;
+    if ((uint64_t)(stride + 1) * h > PNG_MAX_RAW) { status = IMAGE_TOO_BIG; goto done; }
+    raw = big_alloc((stride + 1) * h);
+    pixels = big_alloc((size_t)w * h);
+    if (!raw || !pixels) { status = IMAGE_NO_MEMORY; goto done; }
+    if (!zlib_inflate(data, data_len, raw, (stride + 1) * h)) goto done;
+    for (unsigned y = 0; y < h; ++y) {
+        uint8_t *row = raw + (size_t)y * (stride + 1);
+        if (row[0] > 4) goto done;
+        unfilter_row(row + 1, y ? row - stride : NULL, stride, bpp, row[0]);
+        row += 1;
+        uint8_t *out = pixels + (size_t)y * w;
+        for (unsigned x = 0; x < w; ++x) {
+            const size_t i = (size_t)x * channels;
+            unsigned g, a = 255;
+            switch (type) {
+            case 0: {
+                const unsigned v = sample(row, i, depth);
+                g = to8(v, depth);
+                if ((int)v == key[0]) a = 0;
+                break;
+            }
+            case 2: {
+                const unsigned r = sample(row, i, depth), gr = sample(row, i + 1, depth), b = sample(row, i + 2, depth);
+                g = (to8(r, depth) * 77u + to8(gr, depth) * 150u + to8(b, depth) * 29u + 128) >> 8;
+                if ((int)r == key[0] && (int)gr == key[1] && (int)b == key[2]) a = 0;
+                break;
+            }
+            case 3: {
+                const unsigned index = sample(row, i, depth);
+                if (index >= colors) goto done;
+                g = palette[index];
+                a = palette_alpha[index];
+                break;
+            }
+            case 4:
+                g = to8(sample(row, i, depth), depth);
+                a = to8(sample(row, i + 1, depth), depth);
+                break;
+            default: {
+                const unsigned r = to8(sample(row, i, depth), depth), gr = to8(sample(row, i + 1, depth), depth),
+                               b = to8(sample(row, i + 2, depth), depth);
+                g = (r * 77 + gr * 150 + b * 29 + 128) >> 8;
+                a = to8(sample(row, i + 3, depth), depth);
+                break;
+            }
+            }
+            out[x] = a == 255 ? (uint8_t)g : on_white(g, a);
+        }
+    }
+    if (width) *width = w;
+    if (height) *height = h;
+    resample(pixels, w, h, 1, whole, gray);
+    status = IMAGE_OK;
+done:
+    big_free(data);
+    big_free(raw);
+    big_free(pixels);
+    return status;
+}
+
+/* ---- Exact pictures ---- */
+
+#define EXACT_SLACK 20 /* how far from 0, 85, 170 or 255 a value may be */
+
+image_exact_t image_exact(const uint8_t *gray)
+{
+    unsigned used = 0;
+    for (unsigned i = 0; i < IMAGE_PIXELS; ++i) {
+        const unsigned level = (gray[i] + 42u) / 85u; /* 0 black .. 3 white */
+        if (abs((int)gray[i] - (int)level * 85) > EXACT_SLACK) return IMAGE_EXACT_NONE;
+        used |= 1u << level;
+    }
+    return used & 0x6 ? IMAGE_EXACT_GRAY : IMAGE_EXACT_BW;
+}
+
+void image_pack_exact(const uint8_t *gray, image_exact_t exact, uint8_t *out)
+{
+    memset(out, 0, exact == IMAGE_EXACT_BW ? IMAGE_BW_BYTES : IMAGE_GRAY_BYTES);
+    for (unsigned i = 0; i < IMAGE_PIXELS; ++i) {
+        const unsigned level = (gray[i] + 42u) / 85u;
+        if (exact == IMAGE_EXACT_BW) {
+            if (level >= 2) out[i / 8] |= (uint8_t)(0x80u >> (i % 8));
+        } else {
+            out[i / 4] |= (uint8_t)((3 - level) << (i % 4 * 2));
+        }
+    }
 }
 
 /* ---- Tone ---- */

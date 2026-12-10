@@ -3,15 +3,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Photo pipeline, independent of ESP-IDF so it runs in the host tests: baseline JPEG to a 200x200
- * 8-bit gray picture (0 black, 255 white), then enhanced and dithered for the panel. */
+/* Photo pipeline, independent of ESP-IDF so it runs in the host tests: baseline JPEG or PNG to a
+ * 200x200 8-bit gray picture (0 black, 255 white), then enhanced and dithered for the panel. */
 #define IMAGE_SIZE 200
 #define IMAGE_PIXELS (IMAGE_SIZE * IMAGE_SIZE)
 #define IMAGE_BW_BYTES (IMAGE_PIXELS / 8)    /* panel rows: MSB leftmost, 1 = white */
 #define IMAGE_GRAY_BYTES (IMAGE_PIXELS / 4)  /* 4 pixels a byte, leftmost in the low bits, 0 white .. 3 black */
 #define IMAGE_HEAD_BYTES 65536               /* enough of the file start to find the EXIF orientation */
 
-typedef enum { IMAGE_OK, IMAGE_NO_MEMORY, IMAGE_UNSUPPORTED, IMAGE_BAD } image_status_t;
+typedef enum {
+    IMAGE_OK, IMAGE_NO_MEMORY, IMAGE_UNSUPPORTED, IMAGE_BAD,
+    IMAGE_PNG_UNSUPPORTED, IMAGE_PNG_BAD, IMAGE_TOO_BIG,
+} image_status_t;
 
 /* Reads up to len bytes into buf, or skips them when buf is NULL; returns how many. */
 typedef size_t (*image_read_t)(void *ctx, uint8_t *buf, size_t len);
@@ -23,6 +26,19 @@ unsigned image_exif_orientation(const uint8_t *data, size_t size);
  * picture is cropped to fill. Progressive JPEGs give IMAGE_UNSUPPORTED. */
 image_status_t image_decode_jpeg(image_read_t read, void *ctx, unsigned orientation, bool whole,
                                  uint8_t *gray, unsigned *width, unsigned *height);
+
+/* Same for a PNG: any colour type and bit depth, transparency laid on white. Interlaced PNGs give
+ * IMAGE_PNG_UNSUPPORTED, and pictures too large for memory IMAGE_TOO_BIG. */
+image_status_t image_decode_png(image_read_t read, void *ctx, bool whole, uint8_t *gray, unsigned *width,
+                                unsigned *height);
+
+/* A picture made of the panel's own shades, as InkFrame Studio saves them: 0 black, 85 dark gray,
+ * 170 light gray and 255 white (a little off is fine). Such a picture is shown as it is, without
+ * enhancing or dithering: in black and white when it has only black and white, else in four grays. */
+typedef enum { IMAGE_EXACT_NONE, IMAGE_EXACT_BW, IMAGE_EXACT_GRAY } image_exact_t;
+image_exact_t image_exact(const uint8_t *gray);
+/* Packs an exact picture: IMAGE_EXACT_BW into panel rows, IMAGE_EXACT_GRAY into four-gray codes. */
+void image_pack_exact(const uint8_t *gray, image_exact_t exact, uint8_t *out);
 
 /* Stretches the levels to the full range and sharpens, which a 200 pixel e-paper picture needs. */
 void image_enhance(uint8_t *gray);

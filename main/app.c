@@ -29,7 +29,7 @@ RTC_DATA_ATTR static struct {
 
 typedef enum { STEP_NONE, STEP_SHOW, STEP_NEXT, STEP_PREV } step_t;
 
-static const char *const photo_exts[] = {".jpg", ".jpeg"};
+static const char *const photo_exts[] = {".jpg", ".jpeg", ".png"};
 
 static void fail_and_restart(void)
 {
@@ -55,11 +55,42 @@ static void sleep_with_message(const char *title, const char *line)
     board_deep_sleep(0, settings_get()->touch_wake);
 }
 
+/* "name.png" for "name.jpg" or "name.jpeg"; false for any other name. */
+static bool png_twin(const char *name, char *out, size_t size)
+{
+    const char *ext = strrchr(name, '.');
+    if (!ext || (strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg"))) return false;
+    const int n = snprintf(out, size, "%.*s.png", (int)(ext - name), name);
+    return n > 0 && (size_t)n < size;
+}
+
+static bool listed(const file_list_t *list, const char *name)
+{
+    for (size_t i = 0; i < list->count; ++i) if (!strcasecmp(list->names[i], name)) return true;
+    return false;
+}
+
+/* InkFrame Studio saves each photo twice: name.jpg, and name.png with the panel's exact shades. Only
+ * the PNG is shown, so the slideshow does not show the same photo twice. */
+static void drop_jpeg_twins(file_list_t *photos)
+{
+    char twin[STORAGE_NAME_BYTES];
+    size_t kept = 0;
+    for (size_t i = 0; i < photos->count; ++i) {
+        if (png_twin(photos->names[i], twin, sizeof(twin)) && listed(photos, twin)) continue;
+        if (kept != i) memcpy(photos->names[kept], photos->names[i], STORAGE_NAME_BYTES);
+        ++kept;
+    }
+    photos->count = kept;
+}
+
 static bool load_photos(file_list_t *photos)
 {
     *photos = (file_list_t){0};
     if (storage_mount() != ESP_OK) return false;
-    return storage_list(STORAGE_PHOTOS, photo_exts, 2, photos);
+    if (!storage_list(STORAGE_PHOTOS, photo_exts, 3, photos)) return false;
+    drop_jpeg_twins(photos);
+    return true;
 }
 
 static void remember(const char *name)
@@ -90,12 +121,14 @@ static void photo_frame(step_t step, bool sleep_at_once)
     file_list_t photos;
     if (!load_photos(&photos) || !photos.count) {
         storage_free(&photos);
-        if (sleep_at_once) sleep_with_message("NO PHOTOS", "PUT JPG FILES IN /PHOTOS");
-        if (!ui_notice("NO PHOTOS", "PUT JPG FILES IN /PHOTOS", "ON THE SD CARD", 10000)) fail_and_restart();
+        if (sleep_at_once) sleep_with_message("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS");
+        if (!ui_notice("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS", "ON THE SD CARD", 10000)) fail_and_restart();
         return;
     }
     const int n = (int)photos.count;
     int idx = rtc.magic == RTC_MAGIC ? storage_find(&photos, rtc.current) : -1;
+    char twin[STORAGE_NAME_BYTES];
+    if (idx < 0 && rtc.magic == RTC_MAGIC && png_twin(rtc.current, twin, sizeof(twin))) idx = storage_find(&photos, twin);
     if (idx < 0) { idx = 0; step = STEP_SHOW; } /* the remembered photo is gone: start from the first */
     if (step == STEP_NEXT) idx = (idx + 1) % n;
     if (step == STEP_PREV) idx = (idx + n - 1) % n;
@@ -133,7 +166,7 @@ static void choose_photo(void)
     file_list_t photos;
     if (!load_photos(&photos) || !photos.count) {
         storage_free(&photos);
-        if (!ui_notice("NO PHOTOS", "PUT JPG FILES IN /PHOTOS", "ON THE SD CARD", 10000)) fail_and_restart();
+        if (!ui_notice("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS", "ON THE SD CARD", 10000)) fail_and_restart();
         return;
     }
     const char **items = calloc(photos.count, sizeof(*items));

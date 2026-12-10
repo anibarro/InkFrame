@@ -286,3 +286,202 @@ mod tests {
         assert_eq!((tall.width, tall.height, tall.gray[3 + 2]), (3, 2, 255)); // bottom right
     }
 }
+
+/// Dark and light gray candidates (reflectance) the calibration photo compares against black and
+/// white dot mixes; the same rows as `video_convert.py --calibrate`.
+pub const CALIBRATION_DARK: [f32; 5] = [0.05, 0.09, 0.13, 0.18, 0.24];
+pub const CALIBRATION_LIGHT: [f32; 5] = [0.30, 0.37, 0.45, 0.53, 0.62];
+
+const DIGITS: [&str; 10] = [
+    "111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
+    "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111",
+];
+
+/// The gray value whose reflectance the board's dither treats as exactly that panel gray, so a flat
+/// patch of it becomes that one shade.
+fn gray_for(reflectance: f32) -> u8 {
+    (0..=255u8).min_by(|&a, &b| {
+        let d = |v: u8| (srgb_to_linear(v as f32 / 255.0) - reflectance).abs();
+        d(a).total_cmp(&d(b))
+    }).unwrap()
+}
+
+/// What each pixel of the calibration photo should end up as on the panel: 0 white, 1 light gray,
+/// 2 dark gray, 3 black (the board's codes), or 255 where it does not matter (edges the board's
+/// sharpening touches, and the digits).
+pub struct Calibration {
+    pub gray: Vec<u8>,
+    pub expect: Vec<u8>,
+    /// The whole plan in the panel's own shades, for the exact PNG.
+    pub shades: Vec<u8>,
+}
+
+/// A 200x200 photo for measuring the panel's grays. Ten numbered rows, twice: on a white background
+/// (left) and on a black one (right), because a gray looks different beside black than beside white.
+/// Each row has a flat panel gray (rows 1-5 dark gray, 6-10 light gray) next to a black and white
+/// dot mix of known reflectance. The row whose two parts look alike gives the gray's value. Along the
+/// bottom: black, dark gray, light gray and white, for measuring from a photo of the screen.
+pub fn calibration(panel: &Panel) -> Calibration {
+    let mut gray = vec![255u8; PIXELS];
+    let mut expect = vec![255u8; PIXELS];
+    let mut shades = vec![255u8; PIXELS];
+    let bayer = [[0, 32, 8, 40, 2, 34, 10, 42], [48, 16, 56, 24, 50, 18, 58, 26], [12, 44, 4, 36, 14, 46, 6, 38], [60, 28, 52, 20, 62, 30, 54, 22],
+                 [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25], [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21]];
+    let mut put = |x: usize, y: usize, code: u8, inner: bool, gray: &mut Vec<u8>| {
+        let value = match code {
+            0 => 255,
+            1 => gray_for(panel.light),
+            2 => gray_for(panel.dark),
+            _ => 0,
+        };
+        gray[y * PANEL + x] = value;
+        expect[y * PANEL + x] = if inner { code } else { 255 };
+        shades[y * PANEL + x] = (3 - code) * 85;
+    };
+    const ROW: usize = 18;
+    for half in 0..2 {
+        let (x0, ground) = (half * 100, if half == 0 { 0u8 } else { 3u8 });
+        for y in 0..180 {
+            for x in x0..x0 + 100 {
+                put(x, y, ground, false, &mut gray);
+            }
+        }
+        for row in 0..10 {
+            let (y0, dark) = (row * ROW + 1, row < 5);
+            let fraction = if dark { CALIBRATION_DARK[row] } else { CALIBRATION_LIGHT[row - 5] };
+            let shade = if dark { 2 } else { 1 };
+            for y in y0..y0 + ROW - 2 {
+                let inner_y = y > y0 && y < y0 + ROW - 3;
+                for x in x0 + 14..x0 + 54 {
+                    put(x, y, shade, inner_y && x > x0 + 14 && x < x0 + 53, &mut gray);
+                }
+                for x in x0 + 56..x0 + 98 {
+                    let on = fraction * 64.0 > bayer[y % 8][x % 8] as f32 + 0.5;
+                    put(x, y, if on { 0 } else { 3 }, inner_y && x > x0 + 56 && x < x0 + 97, &mut gray);
+                }
+            }
+            // The row number, in the colour opposite the background.
+            let ink = if half == 0 { 3 } else { 0 };
+            for (k, d) in (row + 1).to_string().bytes().enumerate() {
+                for (i, c) in DIGITS[(d - b'0') as usize].bytes().enumerate() {
+                    if c == b'1' {
+                        put(x0 + 2 + k * 5 + i % 3, y0 + 5 + i / 3, ink, false, &mut gray);
+                    }
+                }
+            }
+        }
+    }
+    // The four shades, side by side.
+    for y in 182..200 {
+        for x in 0..PANEL {
+            let code = 3 - (x / 50) as u8;
+            let inner = y > 183 && y < 198 && x % 50 > 2 && x % 50 < 47;
+            put(x, y, code, inner, &mut gray);
+        }
+    }
+    Calibration { gray, expect, shades }
+}
+
+/// The calibration photo as the JPEG to put in /photos; quality 100, so the dot mixes survive.
+pub fn calibration_jpeg(panel: &Panel) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 100)
+        .encode(&calibration(panel).gray, PANEL as u32, PANEL as u32, image::ExtendedColorType::L8)
+        .expect("encoding to memory");
+    out
+}
+
+/// The calibration photo as an exact PNG: the board shows its four shades as they are.
+pub fn calibration_png(panel: &Panel) -> Vec<u8> {
+    encode_exact_png(&calibration(panel).shades)
+}
+
+/// What the board shows for a JPEG, in the panel's own shades as an exact PNG stores them: 0 black,
+/// 85 dark gray, 170 light gray, 255 white (black and white only, when not in four-gray mode).
+pub fn board_shades(jpeg: &[u8], gray_mode: bool, panel: &Panel) -> Vec<u8> {
+    let mut g = image::load_from_memory(jpeg).map(|i| i.to_luma8().into_raw()).unwrap_or_else(|_| vec![255; PIXELS]);
+    g.resize(PIXELS, 255);
+    enhance(&mut g);
+    if gray_mode {
+        diffuse(&g, &[1.0, panel.light, panel.dark, 0.0]).into_iter().map(|c| (3 - c) * 85).collect()
+    } else {
+        diffuse(&g, &[0.0, 1.0]).into_iter().map(|c| c * 255).collect()
+    }
+}
+
+/// A 200x200 gray PNG of the panel's shades: 1 bit a pixel when it is only black and white, else 2.
+/// The board recognises it and shows it pixel for pixel, in the mode its shades need.
+pub fn encode_exact_png(shades: &[u8]) -> Vec<u8> {
+    let bw = shades.iter().all(|&v| v == 0 || v == 255);
+    let depth = if bw { 1 } else { 2 };
+    let per_byte = 8 / depth;
+    let mut data = Vec::with_capacity(PIXELS / per_byte);
+    for row in shades.chunks(PANEL) {
+        for group in row.chunks(per_byte) {
+            let mut byte = 0u8;
+            for (i, &v) in group.iter().enumerate() {
+                let level = (v as usize + 42) / 85; // 0 black .. 3 white
+                let sample = if bw { (level >= 2) as u8 } else { level as u8 };
+                byte |= sample << (8 - depth * (i + 1));
+            }
+            data.push(byte);
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, PANEL as u32, PANEL as u32);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(if bw { png::BitDepth::One } else { png::BitDepth::Two });
+    encoder.set_compression(png::Compression::High);
+    let mut writer = encoder.write_header().expect("writing to memory");
+    writer.write_image_data(&data).expect("writing to memory");
+    writer.finish().expect("writing to memory");
+    out
+}
+
+/// The board's codes for a JPEG: 0 white .. 3 black, as board_view picks them in four-gray mode.
+pub fn board_codes(jpeg: &[u8], panel: &Panel) -> Vec<u8> {
+    let mut g = image::load_from_memory(jpeg).map(|i| i.to_luma8().into_raw()).unwrap_or_else(|_| vec![255; PIXELS]);
+    g.resize(PIXELS, 255);
+    enhance(&mut g);
+    diffuse(&g, &[1.0, panel.light, panel.dark, 0.0])
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    /// The board stretches, sharpens and dithers every photo: the patches must come through as
+    /// exactly the intended shades, and the mixes as exactly the intended black and white dots.
+    #[test]
+    fn calibration_survives_the_board() {
+        let panel = Panel::default();
+        let c = calibration(&panel);
+        let codes = board_codes(&calibration_jpeg(&panel), &panel);
+        let (mut checked, mut wrong) = (0, 0);
+        for i in 0..PIXELS {
+            if c.expect[i] != 255 {
+                checked += 1;
+                if codes[i] != c.expect[i] {
+                    wrong += 1;
+                }
+            }
+        }
+        assert!(checked > 20_000, "{checked}");
+        assert!(wrong * 1000 <= checked, "{wrong} of {checked} pixels changed");
+    }
+
+    /// The exact PNG decodes back to the same shades, at the smallest bit depth that holds them.
+    #[test]
+    fn exact_png_round_trips() {
+        let panel = Panel::default();
+        let c = calibration(&panel);
+        let png = calibration_png(&panel);
+        let back = image::load_from_memory(&png).unwrap().to_luma8().into_raw();
+        assert_eq!(back, c.shades);
+        assert_eq!(png[24], 2, "bit depth");
+        let bw: Vec<u8> = (0..PIXELS).map(|i| if (i / 7) % 2 == 0 { 0 } else { 255 }).collect();
+        let png = encode_exact_png(&bw);
+        assert_eq!(png[24], 1, "bit depth");
+        assert_eq!(image::load_from_memory(&png).unwrap().to_luma8().into_raw(), bw);
+    }
+}

@@ -1633,6 +1633,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "image",
+ "png",
  "rfd",
  "rodio",
  "serde_json",
