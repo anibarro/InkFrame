@@ -87,6 +87,7 @@ If you leave the Home menu idle, the board turns back into a photo frame and goe
 | AWAKE | 10 to 120 s | How long the board stays awake after the last input. |
 | TOUCH WAKE | OFF, ON | With this on, a touch wakes the board too. The touch chip stays powered during sleep, which uses more battery. |
 | VIDEO | 4 GRAYS, DITHERED | How 2-bit videos are shown. |
+| SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. OFF leaves the sound chip powered down. |
 | TOUCH TEST | | Shows where taps land, to check the touch orientation. |
 
 Settings are saved in flash.

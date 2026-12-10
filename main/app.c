@@ -230,18 +230,20 @@ static void settings_menu(void)
     unsigned selected = 0;
     for (;;) {
         settings_t s = *settings_get();
-        char lines[7][32];
+        char lines[8][32];
         slideshow_text(lines[0], sizeof(lines[0]), s.slideshow_minutes);
         snprintf(lines[1], sizeof(lines[1]), "PHOTOS: %s", s.photo_gray ? "4 GRAYS" : "BLACK+WHITE");
         snprintf(lines[2], sizeof(lines[2]), "FIT: %s", s.photo_whole ? "WHOLE PHOTO" : "FILL SCREEN");
         snprintf(lines[3], sizeof(lines[3]), "AWAKE: %u S", s.awake_seconds);
         snprintf(lines[4], sizeof(lines[4]), "TOUCH WAKE: %s", s.touch_wake ? "ON" : "OFF");
         snprintf(lines[5], sizeof(lines[5]), "VIDEO: %s", s.video_dither ? "DITHERED" : "4 GRAYS");
-        snprintf(lines[6], sizeof(lines[6]), "TOUCH TEST");
-        const char *items[] = {lines[0], lines[1], lines[2], lines[3], lines[4], lines[5], lines[6], "BACK"};
-        const int choice = ui_menu("SETTINGS", items, 8, &selected, true, s.awake_seconds * 3000);
+        if (s.sound) snprintf(lines[6], sizeof(lines[6]), "SOUND: %u OF %u", s.sound, SETTINGS_SOUND_MAX);
+        else snprintf(lines[6], sizeof(lines[6]), "SOUND: OFF");
+        snprintf(lines[7], sizeof(lines[7]), "TOUCH TEST");
+        const char *items[] = {lines[0], lines[1], lines[2], lines[3], lines[4], lines[5], lines[6], lines[7], "BACK"};
+        const int choice = ui_menu("SETTINGS", items, 9, &selected, true, s.awake_seconds * 3000);
         if (choice == UI_FAILED) fail_and_restart();
-        if (choice < 0 || choice == 7) return;
+        if (choice < 0 || choice == 8) return;
         switch (choice) {
         case 0: {
             size_t i = 0;
@@ -259,7 +261,8 @@ static void settings_menu(void)
         }
         case 4: s.touch_wake = !s.touch_wake; break;
         case 5: s.video_dither = !s.video_dither; break;
-        case 6: touch_test(); continue;
+        case 6: s.sound = (uint8_t)((s.sound + 1) % (SETTINGS_SOUND_MAX + 1)); break;
+        case 7: touch_test(); continue;
         }
         settings_save(&s);
     }
