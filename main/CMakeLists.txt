@@ -1,0 +1,6 @@
+idf_component_register(
+    SRCS "app.c" "board.c" "draw.c" "image.c" "input.c" "photo.c" "screen.c" "settings.c" "storage.c"
+         "touch.c" "ui.c" "video_format.c" "video_player.c"
+    INCLUDE_DIRS "."
+    REQUIRES epd_fast ssd1681_fast game_audio ws154_pins ws154_power tjpgd
+             fatfs sdmmc esp_driver_sdmmc esp_driver_gpio esp_driver_i2c esp_timer esp_hw_support nvs_flash heap)

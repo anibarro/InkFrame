@@ -1,0 +1,3 @@
+[submodule "components/esp32-ws154"]
+	path = components/esp32-ws154
+	url = https://github.com/kuslota/esp32-ws154.git

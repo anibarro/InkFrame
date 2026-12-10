@@ -1,0 +1,17 @@
+menu "InkFrame"
+
+config INKFRAME_TOUCH_SWAP_XY
+    bool "Swap the touch X and Y axes"
+    default n
+    help
+        Set if taps on the left and right of the screen register as top and bottom.
+
+config INKFRAME_TOUCH_MIRROR_X
+    bool "Mirror touch X"
+    default n
+
+config INKFRAME_TOUCH_MIRROR_Y
+    bool "Mirror touch Y"
+    default n
+
+endmenu

@@ -1,0 +1,37 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Photo pipeline, independent of ESP-IDF so it runs in the host tests: baseline JPEG to a 200x200
+ * 8-bit gray picture (0 black, 255 white), then enhanced and dithered for the panel. */
+#define IMAGE_SIZE 200
+#define IMAGE_PIXELS (IMAGE_SIZE * IMAGE_SIZE)
+#define IMAGE_BW_BYTES (IMAGE_PIXELS / 8)    /* panel rows: MSB leftmost, 1 = white */
+#define IMAGE_GRAY_BYTES (IMAGE_PIXELS / 4)  /* 4 pixels a byte, leftmost in the low bits, 0 white .. 3 black */
+#define IMAGE_HEAD_BYTES 65536               /* enough of the file start to find the EXIF orientation */
+
+typedef enum { IMAGE_OK, IMAGE_NO_MEMORY, IMAGE_UNSUPPORTED, IMAGE_BAD } image_status_t;
+
+/* Reads up to len bytes into buf, or skips them when buf is NULL; returns how many. */
+typedef size_t (*image_read_t)(void *ctx, uint8_t *buf, size_t len);
+
+/* EXIF orientation (1..8) from the start of a JPEG file; 1 when absent or unreadable. */
+unsigned image_exif_orientation(const uint8_t *data, size_t size);
+
+/* Decodes, turns upright and scales to IMAGE_SIZE square: whole letterboxes on white, otherwise the
+ * picture is cropped to fill. Progressive JPEGs give IMAGE_UNSUPPORTED. */
+image_status_t image_decode_jpeg(image_read_t read, void *ctx, unsigned orientation, bool whole,
+                                 uint8_t *gray, unsigned *width, unsigned *height);
+
+/* Stretches the levels to the full range and sharpens, which a 200 pixel e-paper picture needs. */
+void image_enhance(uint8_t *gray);
+
+/* Error diffusion in linear reflectance, the way neighbouring dots mix on the panel. */
+void image_dither_bw(const uint8_t *gray, uint8_t *panel);
+/* Four levels: black, the panel's dark and light grays (reflectance 0..1), white. */
+void image_dither_gray(const uint8_t *gray, uint8_t *packed, float dark, float light);
+#define IMAGE_DARK_GRAY 0.12f
+#define IMAGE_LIGHT_GRAY 0.42f
+
+const char *image_status_text(image_status_t status);
