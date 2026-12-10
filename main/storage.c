@@ -21,7 +21,6 @@ esp_err_t storage_mount(void)
     host.max_freq_khz = SDMMC_FREQ_DEFAULT;
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 1; slot.clk = WS154_SD_CLK; slot.cmd = WS154_SD_CMD; slot.d0 = WS154_SD_D0;
-    slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
     const esp_vfs_fat_sdmmc_mount_config_t mount = {.format_if_mount_failed = false, .max_files = 3};
     esp_err_t error = esp_vfs_fat_sdmmc_mount(STORAGE_ROOT, &host, &slot, &mount, &card);
     if (error) { card = NULL; ESP_LOGE(TAG, "SD_MOUNT_FAILED,%s", esp_err_to_name(error)); }
