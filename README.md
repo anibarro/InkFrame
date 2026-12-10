@@ -35,6 +35,8 @@ The board decodes baseline JPEGs itself, at any size and the right way up (it re
 python3 tools/photo_prep.py ~/Pictures/holiday /path/to/sdcard/photos
 ```
 
+For a preview of how each photo and video will look on the panel, with cropping and tone controls, use the desktop converter in [tools/studio](tools/studio/README.md).
+
 ## Using it
 
 ### Photo frame
