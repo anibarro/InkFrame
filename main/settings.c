@@ -3,18 +3,27 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
-#define VERSION 1
+#define VERSION 2 /* 1 had no sound level; it still loads, with the default level */
 
 static settings_t current = {
     .slideshow_minutes = 0, .photo_gray = false, .photo_whole = false, .touch_wake = false,
-    .video_dither = false, .awake_seconds = 20,
+    .video_dither = false, .awake_seconds = 20, .sound = 3,
 };
 
 typedef struct {
     uint8_t version;
     uint8_t photo_gray, photo_whole, touch_wake, video_dither, awake_seconds;
     uint16_t slideshow_minutes;
+    uint8_t sound;
 } stored_t;
+
+/* The size version 1 stored: everything up to the sound level. */
+#define STORED_V1_BYTES 8
+
+float settings_sound_db(uint8_t sound)
+{
+    return -6.0f * (float)(SETTINGS_SOUND_MAX - (sound ? sound : 1));
+}
 
 void settings_load(void)
 {
@@ -26,13 +35,17 @@ void settings_load(void)
     }
     nvs_handle_t nvs;
     if (error || nvs_open("inkframe", NVS_READONLY, &nvs)) return;
-    stored_t s;
+    stored_t s = {0};
     size_t size = sizeof(s);
-    if (nvs_get_blob(nvs, "settings", &s, &size) == ESP_OK && size == sizeof(s) && s.version == VERSION) {
+    const bool read = nvs_get_blob(nvs, "settings", &s, &size) == ESP_OK;
+    const bool v2 = read && size == sizeof(s) && s.version == VERSION;
+    const bool v1 = read && size == STORED_V1_BYTES && s.version == 1;
+    if (v2 || v1) {
         current = (settings_t){
             .slideshow_minutes = s.slideshow_minutes, .photo_gray = s.photo_gray, .photo_whole = s.photo_whole,
             .touch_wake = s.touch_wake, .video_dither = s.video_dither,
             .awake_seconds = s.awake_seconds >= 5 ? s.awake_seconds : 20,
+            .sound = v2 && s.sound <= SETTINGS_SOUND_MAX ? s.sound : current.sound,
         };
     }
     nvs_close(nvs);
@@ -47,6 +60,7 @@ void settings_save(const settings_t *settings)
         .version = VERSION, .photo_gray = settings->photo_gray, .photo_whole = settings->photo_whole,
         .touch_wake = settings->touch_wake, .video_dither = settings->video_dither,
         .awake_seconds = settings->awake_seconds, .slideshow_minutes = settings->slideshow_minutes,
+        .sound = settings->sound,
     };
     nvs_handle_t nvs;
     if (nvs_open("inkframe", NVS_READWRITE, &nvs)) return;

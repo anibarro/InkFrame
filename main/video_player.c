@@ -430,7 +430,14 @@ bool video_player_select(void)
             ok = ui_notice("VIDEO ERROR", "CANNOT OPEN OR NOT AN IBV FILE", name, 10000);
             continue;
         }
-        P.audio_ok = P.h.audio_rate && board_audio_start() == ESP_OK;
+        /* The audio component starts with output disabled: enable it at the chosen level, or leave
+         * the codec off when sound is off. */
+        const uint8_t sound = settings_get()->sound;
+        P.audio_ok = P.h.audio_rate && sound && board_audio_start() == ESP_OK;
+        if (P.audio_ok) {
+            game_audio_set_volume(settings_sound_db(sound));
+            game_audio_set_enabled(true);
+        }
         char title[sizeof(P.h.title)];
         memcpy(title, P.h.title, sizeof(title));
         if (!screen_close()) { close_video(); ok = false; break; }

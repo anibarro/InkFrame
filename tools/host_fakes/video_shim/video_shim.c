@@ -120,8 +120,11 @@ void game_audio_set_playing(bool playing)
     pthread_mutex_unlock(&shim.lock);
 }
 esp_err_t board_audio_start(void) { return ESP_OK; }
+void game_audio_set_volume(float db) { (void)db; }
+void game_audio_set_enabled(bool enabled) { (void)enabled; }
+float settings_sound_db(uint8_t sound) { return -6.0f * (float)(SETTINGS_SOUND_MAX - sound); }
 
-static settings_t settings = {.awake_seconds = 20};
+static settings_t settings = {.awake_seconds = 20, .sound = 3};
 const settings_t *settings_get(void) { return &settings; }
 esp_err_t storage_mount(void) { return ESP_OK; }
 bool storage_list(const char *dir, const char *const *exts, size_t ext_count, file_list_t *out)

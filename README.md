@@ -26,7 +26,7 @@ Use a FAT32 card with two folders:
 
 | Folder | What goes in it |
 | --- | --- |
-| `/photos` | JPEG files (`.jpg`, `.jpeg`), shown in name order |
+| `/photos` | JPEG and PNG files (`.jpg`, `.jpeg`, `.png`), shown in name order. A 200×200 PNG made only of black, dark gray, light gray and white (0, 85, 170, 255) is shown pixel for pixel, in four grays or black and white as its shades need; InkFrame Studio saves one beside each JPEG, and when `name.png` and `name.jpg` are both there only the PNG is shown |
 | `/videos` | `.ibv` files made by `tools/video_convert.py` (see [docs/video.md](docs/video.md)) |
 
 The board decodes baseline JPEGs itself, at any size and the right way up (it reads the EXIF orientation). Progressive JPEGs, and formats like PNG or HEIC, need converting first. The prep script does that, and it also makes photos open faster:
@@ -34,6 +34,8 @@ The board decodes baseline JPEGs itself, at any size and the right way up (it re
 ```sh
 python3 tools/photo_prep.py ~/Pictures/holiday /path/to/sdcard/photos
 ```
+
+For a preview of how each photo and video will look on the panel, with cropping and tone controls, use the desktop converter in [tools/studio](tools/studio/README.md).
 
 ## Using it
 
@@ -85,6 +87,7 @@ If you leave the Home menu idle, the board turns back into a photo frame and goe
 | AWAKE | 10 to 120 s | How long the board stays awake after the last input. |
 | TOUCH WAKE | OFF, ON | With this on, a touch wakes the board too. The touch chip stays powered during sleep, which uses more battery. |
 | VIDEO | 4 GRAYS, DITHERED | How 2-bit videos are shown. |
+| SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. OFF leaves the sound chip powered down. |
 | TOUCH TEST | | Shows where taps land, to check the touch orientation. |
 
 Settings are saved in flash.
@@ -117,5 +120,5 @@ This runs the host tests: the photo pipeline is checked against Pillow, and the 
 | `main/input.c`, `main/touch.c` | Buttons (click, hold, both) and FT6336 touch (tap, hold, swipe) |
 | `main/screen.c`, `main/ui.c`, `main/draw.c` | Panel presenter, menus, 5×7 font |
 | `components/esp32-ws154` | Display driver, audio and power (submodule) |
-| `components/tjpgd` | TJpgDec R0.03 |
+| `components/tjpgd` | TJpgDec R0.03, with grayscale output clipped to 0..255 (it wrapped around at hard edges) |
 | `tools/` | Video converter, photo prep, host tests |

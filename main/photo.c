@@ -27,6 +27,12 @@ static photo_result_t show_error(const char *name, const char *why)
     return screen_message("CANNOT SHOW", line, why, "BOOT: NEXT  PWR: BACK") ? PHOTO_FILE_ERROR : PHOTO_PANEL_ERROR;
 }
 
+static bool is_png(const char *name)
+{
+    const char *ext = strrchr(name, '.');
+    return ext && !strcasecmp(ext, ".png");
+}
+
 photo_result_t photo_show(const char *name)
 {
     const settings_t *s = settings_get();
@@ -39,7 +45,10 @@ photo_result_t photo_show(const char *name)
     uint8_t *gray = heap_caps_malloc(IMAGE_PIXELS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     image_status_t status = IMAGE_NO_MEMORY;
     unsigned orientation = 1, w = 0, h = 0;
-    if (head && gray) {
+    const bool png = is_png(name);
+    if (png && gray) {
+        status = image_decode_png(file_read, f, s->photo_whole, gray, &w, &h);
+    } else if (head && gray) {
         const size_t n = fread(head, 1, IMAGE_HEAD_BYTES, f);
         orientation = image_exif_orientation(head, n);
         status = fseek(f, 0, SEEK_SET) ? IMAGE_BAD
@@ -52,21 +61,27 @@ photo_result_t photo_show(const char *name)
         ESP_LOGW(TAG, "PHOTO_FAILED,%s,%s", name, image_status_text(status));
         return show_error(name, image_status_text(status));
     }
-    image_enhance(gray);
+    /* A 200x200 PNG of the panel's own shades (InkFrame Studio saves one beside each JPEG) is shown
+     * pixel for pixel, in the mode its shades need, whatever the photo settings say. */
+    const image_exact_t exact = png && w == IMAGE_SIZE && h == IMAGE_SIZE ? image_exact(gray) : IMAGE_EXACT_NONE;
+    const bool gray_mode = exact == IMAGE_EXACT_NONE ? s->photo_gray : exact == IMAGE_EXACT_GRAY;
+    if (exact == IMAGE_EXACT_NONE) image_enhance(gray);
     uint8_t *frame = screen_frame();
-    if (s->photo_gray) {
-        image_dither_gray(gray, gray_image, IMAGE_DARK_GRAY, IMAGE_LIGHT_GRAY);
+    if (gray_mode) {
+        if (exact != IMAGE_EXACT_NONE) image_pack_exact(gray, exact, gray_image);
+        else image_dither_gray(gray, gray_image, IMAGE_DARK_GRAY, IMAGE_LIGHT_GRAY);
         memset(frame, 0x00, SSD1681_FRAME_BYTES); /* grayscale mode drives the picture from the gray image */
         screen_set_gray(gray_image, GAME_VIEW_FULL);
         screen_set_mode(DISPLAY_GRAYSCALE);
     } else {
-        image_dither_bw(gray, frame);
+        if (exact != IMAGE_EXACT_NONE) image_pack_exact(gray, exact, frame);
+        else image_dither_bw(gray, frame);
         screen_set_mode(DISPLAY_STANDARD);
     }
     heap_caps_free(gray);
     const int64_t t1 = esp_timer_get_time();
     const bool ok = screen_show_clean();
-    ESP_LOGI(TAG, "PHOTO_SHOWN,%s,size,%ux%u,orientation,%u,gray,%d,decode_ms,%lld,refresh_ms,%lld", name, w, h,
-             orientation, s->photo_gray, (long long)(t1 - t0) / 1000, (long long)(esp_timer_get_time() - t1) / 1000);
+    ESP_LOGI(TAG, "PHOTO_SHOWN,%s,size,%ux%u,orientation,%u,gray,%d,exact,%d,decode_ms,%lld,refresh_ms,%lld", name, w,
+             h, orientation, gray_mode, exact, (long long)(t1 - t0) / 1000, (long long)(esp_timer_get_time() - t1) / 1000);
     return ok ? PHOTO_OK : PHOTO_PANEL_ERROR;
 }

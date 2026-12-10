@@ -162,6 +162,17 @@ with tempfile.TemporaryDirectory(prefix='image-') as tmp:
     if status or gray is None:
         fail('flat image')
 
+    # Hard black and white edges make the decoder overshoot past 0 and 255; it must clip, not wrap
+    # around (a white pixel turning black showed as dark specks in bright skies).
+    edges = tmp / 'edges.jpg'
+    tiles = (np.indices((200, 200)).sum(0) // 7 % 2 * 255).astype(np.uint8)
+    tiles[::9, :] = 255 - tiles[::9, :]
+    Image.fromarray(tiles).save(edges, quality=100)
+    status, _, gray, _, _ = run(edges, False)
+    error = np.abs(gray - np.asarray(Image.open(edges).convert('L'), dtype=np.float32))
+    if status or error.max() > 8:
+        fail(f'hard edges: status {status}, largest difference from Pillow {error.max():.0f} (wrapped around?)')
+
     # Progressive JPEGs are refused cleanly, garbage too.
     prog = tmp / 'prog.jpg'
     scene(640, 480).save(prog, quality=90, progressive=True)
