@@ -1,0 +1,66 @@
+# Builds the InkFrame firmware with ESP-IDF 6.1 on every push to main (the file is kept as an
+# artifact of the run) and publishes it as a GitHub Release on tags such as firmware-v0.1.0.
+name: Firmware
+
+on:
+  push:
+    branches: [main]
+    tags: ["firmware-v*"]
+    paths-ignore: ["tools/studio/**", "docs/**", "**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          . "$IDF_PATH/export.sh"
+          idf.py build
+          idf.py merge-bin -o inkframe-merged.bin
+          mkdir -p dist
+          cp build/inkframe-merged.bin dist/ 2>/dev/null || cp inkframe-merged.bin dist/
+          esptool.py --chip esp32s3 image-info dist/inkframe-merged.bin | tail -n 5
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inkframe-firmware
+          path: dist/inkframe-merged.bin
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: inkframe-firmware
+          path: dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'EOF'
+          InkFrame firmware for the Waveshare ESP32-S3-Touch-ePaper-1.54 V2.
+
+          `inkframe-merged.bin` holds the bootloader, partition table and app: write it at address 0x0.
+
+          **With a browser (Chrome or Edge):** open https://espressif.github.io/esptool-js/, connect the board, add the file at address 0x0 and press Program.
+
+          **With esptool:** `esptool --chip esp32s3 write-flash 0x0 inkframe-merged.bin`
+
+          If the board is not found, hold BOOT while plugging in the USB cable.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/inkframe-merged.bin --repo "$GITHUB_REPOSITORY" \
+            --title "InkFrame firmware ${GITHUB_REF_NAME#firmware-}" --notes-file notes.md
