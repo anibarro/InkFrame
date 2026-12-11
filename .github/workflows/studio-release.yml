@@ -1,0 +1,107 @@
+# Builds InkFrame Studio for Windows, macOS and Linux and publishes it as a GitHub Release.
+# Push a tag such as studio-v0.1.0 to make a release; "Run workflow" in the Actions tab only builds
+# (the files are kept as artifacts of the run).
+name: Studio release
+
+on:
+  push:
+    tags: ["studio-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    working-directory: tools/studio
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: inkframe-studio-windows-x64.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: inkframe-studio-macos-apple-silicon
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: inkframe-studio-macos-intel
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: inkframe-studio-linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux libraries (windowing, file dialogs, sound)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libasound2-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.target }}
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tools/studio/target
+          key: studio-${{ matrix.target }}-${{ hashFiles('tools/studio/Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Name the file
+        shell: bash
+        run: |
+          mkdir -p dist
+          bin=target/${{ matrix.target }}/release/inkframe-studio
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          cp "$bin" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: tools/studio/dist/${{ matrix.asset }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'EOF'
+          InkFrame Studio converts photos and videos for the InkFrame SD card, with a preview of how they look on the panel.
+
+          **Downloads**
+          - Windows: `inkframe-studio-windows-x64.exe`
+          - Mac: `inkframe-studio-macos-apple-silicon` (M1 and later) or `inkframe-studio-macos-intel`
+          - Linux: `inkframe-studio-linux-x64`
+
+          **Videos need [ffmpeg](https://ffmpeg.org).** On Windows: `winget install Gyan.FFmpeg`; on Mac: `brew install ffmpeg`; on Linux: your package manager.
+
+          The apps are not signed. On Windows, SmartScreen may say "unknown publisher": choose More info, then Run anyway. On Mac, run `chmod +x` on the file, then right-click it and choose Open the first time.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "InkFrame Studio ${GITHUB_REF_NAME#studio-}" --notes-file notes.md
