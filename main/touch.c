@@ -51,9 +51,9 @@ static void touch_task(void *unused)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));
         const int64_t now = esp_timer_get_time();
-        /* INT goes low on contact; poll the controller only then, or while tracking a finger. */
+        /* The FT6336 only pulses INT briefly with each new report (polling mode), so sampling the pin every
+         * 20 ms misses almost every touch. Reading the five touch bytes costs under a millisecond: poll them. */
         if (!board_touch_powered() || now < quiet_until) { down = false; continue; }
-        if (!down && gpio_get_level(BOARD_TP_INT) != 0) continue;
         bool ok;
         int px, py;
         const bool contact = read_point(&px, &py, &ok);
