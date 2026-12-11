@@ -41,8 +41,19 @@ int ui_list(const char *title, const ui_entry_t *entries, unsigned count, unsign
 /* The same for a plain list of names (photos, videos), with a back button. Returns the item. */
 int ui_menu(const char *title, const char *const *items, unsigned count, unsigned *selected, int32_t idle_ms);
 
+/* Shows the battery level and the time at the right end of the title bar, until turned off. Reads the
+ * battery and the clock when turned on. */
+void ui_show_status(bool on);
+
+/* The status bar over the top STATUS_BAR_H rows of a 1 bpp panel-size frame (the photo frame's): black, with
+ * the time at the left and the battery at the right, in white. Reads the clock and the battery. */
+#define UI_STATUS_BAR_H 11
+void ui_draw_status_bar(uint8_t *frame);
+
 /* Pieces of the layout, for screens that draw their own content: the title bar and the bottom button. */
 void ui_draw_header(uint8_t *frame, const char *title);
+/* A button: black with white text when solid, else a frame with black text. */
+void ui_draw_button(uint8_t *frame, int x, int y, int w, int h, const char *label, bool solid);
 void ui_draw_footer(uint8_t *frame, ui_footer_t style, const char *label, bool selected);
 
 /* A message until any input or timeout_ms. False if the panel failed. */

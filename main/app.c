@@ -1,4 +1,5 @@
 #include "board.h"
+#include "clock.h"
 #include "draw.h"
 #include "input.h"
 #include "photo.h"
@@ -228,6 +229,91 @@ static void touch_test(void)
     }
 }
 
+/* ---- Set time ---- */
+
+enum { F_YEAR, F_MONTH, F_DAY, F_HOUR, F_MINUTE, FIELDS };
+static const int field_x[FIELDS] = {20, 94, 144, 57, 107};
+static const int field_y[FIELDS] = {36, 36, 36, 76, 76};
+static const int field_w[FIELDS] = {60, 36, 36, 36, 36};
+#define FIELD_H 30
+#define TIME_BTN_Y 118
+#define TIME_BTN_H 40
+
+static void field_adjust(int v[FIELDS], int field, int delta)
+{
+    static const int lo[FIELDS] = {2024, 1, 1, 0, 0}, hi[FIELDS] = {2099, 12, 31, 23, 59};
+    const int max = field == F_DAY ? clock_days_in_month(v[F_YEAR], v[F_MONTH]) : hi[field];
+    const int span = max - lo[field] + 1;
+    v[field] = lo[field] + ((v[field] - lo[field] + delta) % span + span) % span;
+    const int dim = clock_days_in_month(v[F_YEAR], v[F_MONTH]);
+    if (v[F_DAY] > dim) v[F_DAY] = dim;
+}
+
+static void draw_field(uint8_t *f, int field, const int v[FIELDS], bool selected)
+{
+    char text[8];
+    snprintf(text, sizeof(text), field == F_YEAR ? "%04d" : "%02d", v[field]);
+    const int x = field_x[field], y = field_y[field], w = field_w[field];
+    draw_rect(f, x, y, w, FIELD_H, true);
+    if (!selected) draw_rect(f, x + 2, y + 2, w - 4, FIELD_H - 4, false);
+    draw_text(f, x + (w - draw_text_width(text, 2)) / 2, y + (FIELD_H - 14) / 2, text, 2, !selected);
+}
+
+static void set_time(void)
+{
+    struct tm now = {.tm_year = 126, .tm_mon = 0, .tm_mday = 1, .tm_hour = 12};
+    clock_get(&now);
+    int v[FIELDS] = {now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_hour, now.tm_min};
+    int field = F_HOUR;
+    screen_set_mode(DISPLAY_STANDARD);
+    for (bool redraw = true;;) {
+        if (redraw) {
+            uint8_t *f = screen_frame();
+            draw_fill(f, false);
+            ui_draw_header(f, "SET TIME");
+            for (int i = 0; i < FIELDS; ++i) draw_field(f, i, v, i == field);
+            draw_text(f, 82, field_y[F_MONTH] + 8, "-", 2, true);
+            draw_text(f, 132, field_y[F_DAY] + 8, "-", 2, true);
+            draw_text(f, 96, field_y[F_HOUR] + 8, ":", 2, true);
+            ui_draw_button(f, 8, TIME_BTN_Y, 88, TIME_BTN_H, "", true);
+            ui_draw_button(f, 104, TIME_BTN_Y, 88, TIME_BTN_H, "", true);
+            draw_rect(f, 40, TIME_BTN_Y + 18, 24, 4, false);              /* minus */
+            draw_rect(f, 136, TIME_BTN_Y + 18, 24, 4, false);             /* plus */
+            draw_rect(f, 146, TIME_BTN_Y + 8, 4, 24, false);
+            ui_draw_button(f, 4, UI_FOOT_Y + 3, 100, 26, "< BACK", false);
+            ui_draw_button(f, 108, UI_FOOT_Y + 3, 88, 26, "SAVE", true);
+            if (!screen_show()) fail_and_restart();
+            redraw = false;
+        }
+        input_event_t e;
+        if (!ui_wait(&e, esp_timer_get_time() + 120000000)) return;
+        static const int swipe[FIELDS] = {5, 3, 7, 6, 10};
+        bool save = false;
+        switch (e.type) {
+        case IN_BOOT: case IN_BOOT_HOLD: field_adjust(v, field, 1); redraw = true; break;
+        case IN_PWR: field = (field + 1) % FIELDS; redraw = true; break;
+        case IN_PWR_HOLD: save = true; break;
+        case IN_BOTH: case IN_TOUCH_HOLD: case IN_SWIPE_RIGHT: return;
+        case IN_SWIPE_UP: field_adjust(v, field, swipe[field]); redraw = true; break;
+        case IN_SWIPE_DOWN: field_adjust(v, field, -swipe[field]); redraw = true; break;
+        case IN_TAP:
+            if (e.y >= UI_FOOT_Y) { if (e.x < 106) return; save = true; break; }
+            if (e.y >= TIME_BTN_Y && e.y < TIME_BTN_Y + TIME_BTN_H) { field_adjust(v, field, e.x < 100 ? -1 : 1); redraw = true; break; }
+            for (int i = 0; i < FIELDS; ++i)
+                if (e.x >= field_x[i] - 6 && e.x < field_x[i] + field_w[i] + 6 && e.y >= field_y[i] - 4 && e.y < field_y[i] + FIELD_H + 4) {
+                    field = i; redraw = true;
+                }
+            break;
+        default: break;
+        }
+        if (save) {
+            const struct tm when = {.tm_year = v[F_YEAR] - 1900, .tm_mon = v[F_MONTH] - 1, .tm_mday = v[F_DAY], .tm_hour = v[F_HOUR], .tm_min = v[F_MINUTE]};
+            if (!clock_set(&when) && !ui_notice("CLOCK ERROR", "THE CLOCK CHIP DID NOT", "ANSWER", 10000)) fail_and_restart();
+            return;
+        }
+    }
+}
+
 /* Which photos the frame shows: a tick for each photo on the card. */
 static void pick_frame_photos(void)
 {
@@ -277,9 +363,9 @@ static void frame_menu(void)
         snprintf(photos_text, sizeof(photos_text), "%u/%u", (unsigned)in_frame, (unsigned)total);
         const ui_entry_t entries[] = {
             UI_GO("SHOW PHOTOS", UI_ICON_FRAME),
-            UI_SECTION("OPTIONS"),
             UI_ROW("SLIDES", slide),
             UI_ROW("PHOTOS", photos_text),
+            UI_SWITCH("STATUS BAR", s.photo_status),
         };
         const int choice = ui_list("PHOTO FRAME", entries, 4, &selected, UI_FOOTER_BACK, "BACK", s.awake_seconds * 3000);
         if (choice == UI_FAILED) fail_and_restart();
@@ -287,14 +373,15 @@ static void frame_menu(void)
         if (choice < 0) return;
         switch (choice) {
         case 0: photo_frame(STEP_SHOW, false); return;
-        case 2: {
+        case 1: {
             size_t i = 0;
             while (i < sizeof(slideshow_steps) / sizeof(slideshow_steps[0]) && slideshow_steps[i] != s.slideshow_minutes) ++i;
             s.slideshow_minutes = slideshow_steps[(i + 1) % (sizeof(slideshow_steps) / sizeof(slideshow_steps[0]))];
             settings_save(&s);
             break;
         }
-        case 3: pick_frame_photos(); break;
+        case 2: pick_frame_photos(); break;
+        case 3: s.photo_status = !s.photo_status; settings_save(&s); break;
         }
     }
 }
@@ -304,7 +391,9 @@ static void settings_menu(void)
     unsigned selected = 1;
     for (;;) {
         settings_t s = *settings_get();
-        char awake[8], sound[8];
+        char awake[8], sound[8], clock_text[8] = "NOT SET";
+        struct tm now;
+        if (clock_get(&now)) snprintf(clock_text, sizeof(clock_text), "%02d:%02d", now.tm_hour, now.tm_min);
         snprintf(awake, sizeof(awake), "%u S", s.awake_seconds);
         if (s.sound) snprintf(sound, sizeof(sound), "%u/%u", s.sound, SETTINGS_SOUND_MAX);
         else snprintf(sound, sizeof(sound), "OFF");
@@ -318,6 +407,7 @@ static void settings_menu(void)
             UI_ROW("AWAKE", awake),
             UI_SWITCH("TOUCH WAKE", s.touch_wake),
             UI_SECTION("TOOLS"),
+            UI_ROW("TIME", clock_text),
             UI_GO("TOUCH TEST", UI_ICON_NONE),
         };
         const unsigned count = sizeof(entries) / sizeof(entries[0]);
@@ -336,7 +426,8 @@ static void settings_menu(void)
             break;
         }
         case 7: s.touch_wake = !s.touch_wake; break;
-        case 9: touch_test(); continue;
+        case 9: set_time(); continue;
+        case 10: touch_test(); continue;
         }
         settings_save(&s);
     }
@@ -354,8 +445,10 @@ static void home(void)
             UI_GO("VIDEOS", UI_ICON_VIDEO),
             UI_GO("SETTINGS", UI_ICON_SETTINGS),
         };
+        ui_show_status(true);
         const int choice = ui_list("INKFRAME", items, 4, &selected, UI_FOOTER_DANGER, "TURN OFF",
                                    settings_get()->awake_seconds * 3000);
+        ui_show_status(false);
         input_wait_release();
         switch (choice) {
         case UI_FAILED: fail_and_restart(); break;
@@ -378,6 +471,7 @@ void app_main(void)
     const board_wake_t wake = board_init(true);
     if (rtc.magic != RTC_MAGIC) memset(&rtc, 0, sizeof(rtc));
     rtc.current[sizeof(rtc.current) - 1] = 0;
+    clock_init();
     esp_err_t error = input_start();
     if (!error) error = touch_start();
     if (error) ESP_LOGE(TAG, "input: %s", esp_err_to_name(error));

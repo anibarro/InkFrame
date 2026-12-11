@@ -10,6 +10,7 @@ typedef struct {
     bool video_dither;          /* 2-bit videos as a dither pattern instead of panel grays */
     uint8_t awake_seconds;      /* idle time before deep sleep */
     uint8_t sound;              /* video sound: 0 off, 1..SETTINGS_SOUND_MAX louder */
+    bool photo_status;          /* a bar with the time and battery level across the top of the photo frame */
 } settings_t;
 
 #define SETTINGS_SOUND_MAX 5

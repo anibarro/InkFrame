@@ -1,4 +1,6 @@
 #include "ui.h"
+#include "battery.h"
+#include "clock.h"
 #include "draw.h"
 #include "screen.h"
 #include "esp_timer.h"
@@ -105,12 +107,62 @@ static void draw_icon(uint8_t *f, int x, int y, ui_icon_t icon, bool fg)
     }
 }
 
+static bool status_on;
+static int status_percent = -1;
+static char status_time[8] = "--:--";
+
+void ui_show_status(bool on)
+{
+    status_on = on;
+    if (!on) return;
+    status_percent = battery_percent();
+    struct tm now;
+    if (clock_get(&now)) snprintf(status_time, sizeof(status_time), "%02d:%02d", now.tm_hour, now.tm_min);
+    else snprintf(status_time, sizeof(status_time), "--:--");
+}
+
+/* Battery above, time below, small and white on the black title bar. */
+static void draw_status(uint8_t *f)
+{
+    const int right = DRAW_SIZE - PAD;
+    draw_text(f, right - draw_text_width(status_time, 1), 16, status_time, 1, false);
+    const int bx = right - 22, by = 4; /* body 20x9 and a 2 px tip */
+    outline(f, bx, by, 20, 9, 1, false);
+    fill_box(f, bx + 20, by + 3, 2, 3, false);
+    if (status_percent >= 0) {
+        fill_box(f, bx + 2, by + 2, 16 * status_percent / 100, 5, false);
+        char text[8];
+        snprintf(text, sizeof(text), "%d%%", status_percent);
+        draw_text(f, bx - 4 - draw_text_width(text, 1), by + 1, text, 1, false);
+    } else {
+        draw_text(f, bx - 4 - draw_text_width("--", 1), by + 1, "--", 1, false);
+    }
+}
+
+void ui_draw_status_bar(uint8_t *f)
+{
+    ui_show_status(true);
+    ui_show_status(false);
+    fill_box(f, 0, 0, DRAW_SIZE, UI_STATUS_BAR_H, true);
+    draw_text(f, 4, 2, status_time, 1, false);
+    const int bx = DRAW_SIZE - 4 - 22, by = 1;
+    outline(f, bx, by, 20, 9, 1, false);
+    fill_box(f, bx + 20, by + 3, 2, 3, false);
+    if (status_percent >= 0) {
+        fill_box(f, bx + 2, by + 2, 16 * status_percent / 100, 5, false);
+        char text[8];
+        snprintf(text, sizeof(text), "%d%%", status_percent);
+        draw_text(f, bx - 4 - draw_text_width(text, 1), by + 1, text, 1, false);
+    }
+}
+
 void ui_draw_header(uint8_t *f, const char *title)
 {
     fill_box(f, 0, 0, DRAW_SIZE, UI_HEAD_H, true);
     char text[24];
     draw_fit(text, sizeof(text), title, 15);
     draw_text(f, PAD, (UI_HEAD_H - 14) / 2, text, 2, false);
+    if (status_on) draw_status(f);
 }
 
 #define FOOT_BTN_Y (UI_FOOT_Y + 3)
@@ -139,6 +191,12 @@ static void draw_arrow_button(uint8_t *f, int x, bool up, bool enabled)
         const int y = up ? cy - 4 + r : cy + 4 - r;
         fill_box(f, cx - r, y, 2 * r + 1, 1, !enabled);
     }
+}
+
+void ui_draw_button(uint8_t *f, int x, int y, int w, int h, const char *label, bool solid)
+{
+    if (solid) fill_box(f, x, y, w, h, true); else outline(f, x, y, w, h, 2, true);
+    draw_text(f, x + (w - draw_text_width(label, 2)) / 2, y + (h - 14) / 2, label, 2, !solid);
 }
 
 void ui_draw_footer(uint8_t *f, ui_footer_t style, const char *label, bool selected)

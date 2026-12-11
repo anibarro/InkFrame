@@ -4,6 +4,7 @@
 #include "screen.h"
 #include "settings.h"
 #include "storage.h"
+#include "ui.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -66,6 +67,14 @@ photo_result_t photo_show(const char *name)
     const image_exact_t exact = png && w == IMAGE_SIZE && h == IMAGE_SIZE ? image_exact(gray) : IMAGE_EXACT_NONE;
     const bool gray_mode = exact == IMAGE_EXACT_NONE ? s->photo_gray : exact == IMAGE_EXACT_GRAY;
     if (exact == IMAGE_EXACT_NONE) image_enhance(gray);
+    if (s->photo_status) {
+        /* The status bar is drawn into the picture itself, so it takes the same route to the panel. */
+        static uint8_t bar[DRAW_ROW_BYTES * UI_STATUS_BAR_H];
+        ui_draw_status_bar(bar);
+        for (unsigned y = 0; y < UI_STATUS_BAR_H; ++y)
+            for (unsigned x = 0; x < IMAGE_SIZE; ++x)
+                gray[y * IMAGE_SIZE + x] = bar[y * DRAW_ROW_BYTES + x / 8] & (0x80u >> (x % 8)) ? 255 : 0;
+    }
     uint8_t *frame = screen_frame();
     if (gray_mode) {
         if (exact != IMAGE_EXACT_NONE) image_pack_exact(gray, exact, gray_image);
