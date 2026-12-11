@@ -75,3 +75,43 @@ bool storage_path(char *out, size_t size, const char *dir, const char *name)
     const int n = snprintf(out, size, "%s/%s", dir, name);
     return n > 0 && (size_t)n < size;
 }
+
+bool storage_frame_excluded(file_list_t *out)
+{
+    *out = (file_list_t){0};
+    out->names = heap_caps_calloc(STORAGE_MAX_FILES, STORAGE_NAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out->names) return false;
+    FILE *file = fopen(STORAGE_FRAME_FILE, "r");
+    if (!file) return true;
+    char line[STORAGE_NAME_BYTES + 8];
+    while (out->count < STORAGE_MAX_FILES && fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] && strlen(line) < STORAGE_NAME_BYTES) strcpy(out->names[out->count++], line);
+    }
+    fclose(file);
+    return true;
+}
+
+bool storage_frame_save(const file_list_t *photos, const bool *in_frame)
+{
+    FILE *file = fopen(STORAGE_FRAME_FILE, "w");
+    if (!file) return false;
+    bool ok = true;
+    for (size_t i = 0; i < photos->count && ok; ++i)
+        if (!in_frame[i]) ok = fprintf(file, "%s\n", photos->names[i]) > 0;
+    return fclose(file) == 0 && ok;
+}
+
+void storage_frame_filter(file_list_t *photos)
+{
+    file_list_t left_out;
+    if (!storage_frame_excluded(&left_out)) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < photos->count; ++i) {
+        if (storage_find(&left_out, photos->names[i]) >= 0) continue;
+        if (kept != i) memcpy(photos->names[kept], photos->names[i], STORAGE_NAME_BYTES);
+        ++kept;
+    }
+    photos->count = kept;
+    storage_free(&left_out);
+}

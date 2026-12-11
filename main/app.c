@@ -84,12 +84,14 @@ static void drop_jpeg_twins(file_list_t *photos)
     photos->count = kept;
 }
 
-static bool load_photos(file_list_t *photos)
+/* frame_only: leave out the photos the person took out of the photo frame. */
+static bool load_photos(file_list_t *photos, bool frame_only)
 {
     *photos = (file_list_t){0};
     if (storage_mount() != ESP_OK) return false;
     if (!storage_list(STORAGE_PHOTOS, photo_exts, 3, photos)) return false;
     drop_jpeg_twins(photos);
+    if (frame_only) storage_frame_filter(photos);
     return true;
 }
 
@@ -119,10 +121,10 @@ static int show(const file_list_t *photos, int idx, bool skip_bad)
 static void photo_frame(step_t step, bool sleep_at_once)
 {
     file_list_t photos;
-    if (!load_photos(&photos) || !photos.count) {
+    if (!load_photos(&photos, true) || !photos.count) {
         storage_free(&photos);
-        if (sleep_at_once) sleep_with_message("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS");
-        if (!ui_notice("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS", "ON THE SD CARD", 10000)) fail_and_restart();
+        if (sleep_at_once) sleep_with_message("NO PHOTOS", "NONE ON THE CARD OR PICKED");
+        if (!ui_notice("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS", "AND PICK THEM IN PHOTO FRAME", 10000)) fail_and_restart();
         return;
     }
     const int n = (int)photos.count;
@@ -164,7 +166,7 @@ static void photo_frame(step_t step, bool sleep_at_once)
 static void choose_photo(void)
 {
     file_list_t photos;
-    if (!load_photos(&photos) || !photos.count) {
+    if (!load_photos(&photos, false) || !photos.count) {
         storage_free(&photos);
         if (!ui_notice("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS", "ON THE SD CARD", 10000)) fail_and_restart();
         return;
@@ -174,7 +176,7 @@ static void choose_photo(void)
     for (size_t i = 0; i < photos.count; ++i) items[i] = photos.names[i];
     int found = rtc.magic == RTC_MAGIC ? storage_find(&photos, rtc.current) : -1;
     unsigned selected = found < 0 ? 0 : (unsigned)found;
-    const int choice = ui_menu("PHOTOS", items, (unsigned)photos.count, &selected, true,
+    const int choice = ui_menu("PHOTOS", items, (unsigned)photos.count, &selected,
                                settings_get()->awake_seconds * 3000);
     if (choice >= 0) remember(photos.names[choice]);
     free(items);
@@ -190,79 +192,151 @@ static const uint8_t awake_steps[] = {10, 20, 30, 60, 120};
 
 static void slideshow_text(char *out, size_t size, uint16_t minutes)
 {
-    if (!minutes) snprintf(out, size, "SLIDESHOW: OFF");
-    else if (minutes < 60) snprintf(out, size, "SLIDESHOW: %u MIN", minutes);
-    else snprintf(out, size, "SLIDESHOW: %u H", minutes / 60);
+    if (!minutes) snprintf(out, size, "OFF");
+    else if (minutes < 60) snprintf(out, size, "%u MIN", minutes);
+    else snprintf(out, size, "%u H", minutes / 60);
 }
 
 static void touch_test(void)
 {
     uint8_t *f = screen_frame();
     screen_set_mode(DISPLAY_STANDARD);
-    draw_fill(f, false);
-    draw_text_centered(f, 80, "TAP ANYWHERE", 2, true);
-    draw_text_centered(f, 110, "BOTH BUTTONS TO LEAVE", 1, true);
-    if (!screen_show()) fail_and_restart();
-    for (;;) {
-        input_event_t e;
-        if (!ui_wait(&e, esp_timer_get_time() + 60000000)) return;
-        if (e.type == IN_BOTH) return;
-        const char *name = e.type == IN_TAP ? "TAP" : e.type == IN_TOUCH_HOLD ? "HOLD" : e.type == IN_SWIPE_LEFT ? "SWIPE LEFT"
-                         : e.type == IN_SWIPE_RIGHT ? "SWIPE RIGHT" : e.type == IN_SWIPE_UP ? "SWIPE UP"
-                         : e.type == IN_SWIPE_DOWN ? "SWIPE DOWN" : e.type == IN_BOOT ? "BOOT" : e.type == IN_PWR ? "PWR" : "HOLD BUTTON";
-        char text[32];
+    input_event_t e = {.type = IN_NONE};
+    for (bool first = true;; first = false) {
         draw_fill(f, false);
-        snprintf(text, sizeof(text), "%s", name);
-        draw_text_centered(f, 20, text, 2, true);
-        if (e.type == IN_TAP || e.type == IN_TOUCH_HOLD) {
-            snprintf(text, sizeof(text), "X %d  Y %d", e.x, e.y);
-            draw_text_centered(f, 44, text, 1, true);
-            draw_rect(f, e.x - 10, e.y, 21, 1, true);
-            draw_rect(f, e.x, e.y - 10, 1, 21, true);
+        ui_draw_header(f, "TOUCH TEST");
+        if (first) {
+            draw_text_centered(f, 70, "TOUCH THE", 2, true);
+            draw_text_centered(f, 90, "SCREEN", 2, true);
+        } else {
+            const char *name = e.type == IN_TAP ? "TAP" : e.type == IN_TOUCH_HOLD ? "HOLD" : e.type == IN_SWIPE_LEFT ? "SWIPE LEFT"
+                             : e.type == IN_SWIPE_RIGHT ? "SWIPE RIGHT" : e.type == IN_SWIPE_UP ? "SWIPE UP"
+                             : e.type == IN_SWIPE_DOWN ? "SWIPE DOWN" : e.type == IN_BOOT ? "BOOT" : e.type == IN_PWR ? "PWR" : "HOLD BUTTON";
+            char text[32];
+            draw_text_centered(f, 48, name, 2, true);
+            if (e.type == IN_TAP || e.type == IN_TOUCH_HOLD) {
+                snprintf(text, sizeof(text), "X %d  Y %d", e.x, e.y);
+                draw_text_centered(f, 76, text, 2, true);
+                draw_rect(f, e.x - 10, e.y, 21, 1, true);
+                draw_rect(f, e.x, e.y - 10, 1, 21, true);
+            }
         }
-        draw_text_centered(f, 186, "BOTH BUTTONS TO LEAVE", 1, true);
+        ui_draw_footer(f, UI_FOOTER_BACK, "BACK", false);
         if (!screen_show()) fail_and_restart();
+        if (!ui_wait(&e, esp_timer_get_time() + 60000000)) return;
+        if (e.type == IN_BOTH || (e.type == IN_TAP && e.y >= UI_FOOT_Y)) return;
+    }
+}
+
+/* Which photos the frame shows: a tick for each photo on the card. */
+static void pick_frame_photos(void)
+{
+    file_list_t photos = {0}, left_out = {0};
+    if (!load_photos(&photos, false) || !photos.count || !storage_frame_excluded(&left_out)) {
+        storage_free(&photos); storage_free(&left_out);
+        if (!ui_notice("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS", "ON THE SD CARD", 10000)) fail_and_restart();
+        return;
+    }
+    const unsigned count = (unsigned)photos.count + 2;
+    ui_entry_t *entries = calloc(count, sizeof(*entries));
+    bool *in_frame = calloc(photos.count, sizeof(bool));
+    if (!entries || !in_frame) { free(entries); free(in_frame); storage_free(&photos); storage_free(&left_out); return; }
+    entries[0] = (ui_entry_t)UI_GO("ALL IN", UI_ICON_NONE);
+    entries[1] = (ui_entry_t)UI_GO("ALL OUT", UI_ICON_NONE);
+    for (size_t i = 0; i < photos.count; ++i) {
+        in_frame[i] = storage_find(&left_out, photos.names[i]) < 0;
+        entries[i + 2] = (ui_entry_t)UI_SWITCH(photos.names[i], in_frame[i]);
+    }
+    storage_free(&left_out);
+    unsigned selected = 2;
+    bool changed = false;
+    for (;;) {
+        const int choice = ui_list("FRAME PHOTOS", entries, count, &selected, UI_FOOTER_BACK, "BACK", settings_get()->awake_seconds * 3000);
+        if (choice == UI_FAILED) fail_and_restart();
+        if (choice < 0) break;
+        changed = true;
+        if (choice < 2) for (size_t i = 0; i < photos.count; ++i) in_frame[i] = entries[i + 2].on = choice == 0;
+        else in_frame[choice - 2] = entries[choice].on = !entries[choice].on;
+    }
+    if (changed && !storage_frame_save(&photos, in_frame) &&
+        !ui_notice("CANNOT SAVE", "THE SD CARD IS READ ONLY", "OR FULL", 10000)) fail_and_restart();
+    free(entries); free(in_frame); storage_free(&photos);
+}
+
+static void frame_menu(void)
+{
+    unsigned selected = 0;
+    for (;;) {
+        settings_t s = *settings_get();
+        char slide[12], photos_text[16];
+        slideshow_text(slide, sizeof(slide), s.slideshow_minutes);
+        file_list_t all = {0};
+        size_t in_frame = 0, total = 0;
+        if (load_photos(&all, false)) { total = all.count; storage_frame_filter(&all); in_frame = all.count; }
+        storage_free(&all);
+        snprintf(photos_text, sizeof(photos_text), "%u/%u", (unsigned)in_frame, (unsigned)total);
+        const ui_entry_t entries[] = {
+            UI_GO("SHOW PHOTOS", UI_ICON_FRAME),
+            UI_SECTION("OPTIONS"),
+            UI_ROW("SLIDES", slide),
+            UI_ROW("PHOTOS", photos_text),
+        };
+        const int choice = ui_list("PHOTO FRAME", entries, 4, &selected, UI_FOOTER_BACK, "BACK", s.awake_seconds * 3000);
+        if (choice == UI_FAILED) fail_and_restart();
+        if (choice == UI_TIMEOUT) { photo_frame(STEP_SHOW, true); return; }
+        if (choice < 0) return;
+        switch (choice) {
+        case 0: photo_frame(STEP_SHOW, false); return;
+        case 2: {
+            size_t i = 0;
+            while (i < sizeof(slideshow_steps) / sizeof(slideshow_steps[0]) && slideshow_steps[i] != s.slideshow_minutes) ++i;
+            s.slideshow_minutes = slideshow_steps[(i + 1) % (sizeof(slideshow_steps) / sizeof(slideshow_steps[0]))];
+            settings_save(&s);
+            break;
+        }
+        case 3: pick_frame_photos(); break;
+        }
     }
 }
 
 static void settings_menu(void)
 {
-    unsigned selected = 0;
+    unsigned selected = 1;
     for (;;) {
         settings_t s = *settings_get();
-        char lines[8][32];
-        slideshow_text(lines[0], sizeof(lines[0]), s.slideshow_minutes);
-        snprintf(lines[1], sizeof(lines[1]), "PHOTOS: %s", s.photo_gray ? "4 GRAYS" : "BLACK+WHITE");
-        snprintf(lines[2], sizeof(lines[2]), "FIT: %s", s.photo_whole ? "WHOLE PHOTO" : "FILL SCREEN");
-        snprintf(lines[3], sizeof(lines[3]), "AWAKE: %u S", s.awake_seconds);
-        snprintf(lines[4], sizeof(lines[4]), "TOUCH WAKE: %s", s.touch_wake ? "ON" : "OFF");
-        snprintf(lines[5], sizeof(lines[5]), "VIDEO: %s", s.video_dither ? "DITHERED" : "4 GRAYS");
-        if (s.sound) snprintf(lines[6], sizeof(lines[6]), "SOUND: %u OF %u", s.sound, SETTINGS_SOUND_MAX);
-        else snprintf(lines[6], sizeof(lines[6]), "SOUND: OFF");
-        snprintf(lines[7], sizeof(lines[7]), "TOUCH TEST");
-        const char *items[] = {lines[0], lines[1], lines[2], lines[3], lines[4], lines[5], lines[6], lines[7], "BACK"};
-        const int choice = ui_menu("SETTINGS", items, 9, &selected, true, s.awake_seconds * 3000);
+        char awake[8], sound[8];
+        snprintf(awake, sizeof(awake), "%u S", s.awake_seconds);
+        if (s.sound) snprintf(sound, sizeof(sound), "%u/%u", s.sound, SETTINGS_SOUND_MAX);
+        else snprintf(sound, sizeof(sound), "OFF");
+        const ui_entry_t entries[] = {
+            UI_SECTION("PICTURE"),
+            UI_ROW("PHOTO", s.photo_gray ? "4 GRAYS" : "B+W"),
+            UI_ROW("FIT", s.photo_whole ? "WHOLE" : "FILL"),
+            UI_ROW("VIDEO", s.video_dither ? "DITHER" : "GRAYS"),
+            UI_SECTION("SYSTEM"),
+            UI_ROW("SOUND", sound),
+            UI_ROW("AWAKE", awake),
+            UI_SWITCH("TOUCH WAKE", s.touch_wake),
+            UI_SECTION("TOOLS"),
+            UI_GO("TOUCH TEST", UI_ICON_NONE),
+        };
+        const unsigned count = sizeof(entries) / sizeof(entries[0]);
+        const int choice = ui_list("SETTINGS", entries, count, &selected, UI_FOOTER_BACK, "BACK", s.awake_seconds * 3000);
         if (choice == UI_FAILED) fail_and_restart();
-        if (choice < 0 || choice == 8) return;
+        if (choice < 0) return;
         switch (choice) {
-        case 0: {
-            size_t i = 0;
-            while (i < sizeof(slideshow_steps) / sizeof(slideshow_steps[0]) && slideshow_steps[i] != s.slideshow_minutes) ++i;
-            s.slideshow_minutes = slideshow_steps[(i + 1) % (sizeof(slideshow_steps) / sizeof(slideshow_steps[0]))];
-            break;
-        }
         case 1: s.photo_gray = !s.photo_gray; break;
         case 2: s.photo_whole = !s.photo_whole; break;
-        case 3: {
+        case 3: s.video_dither = !s.video_dither; break;
+        case 5: s.sound = (uint8_t)((s.sound + 1) % (SETTINGS_SOUND_MAX + 1)); break;
+        case 6: {
             size_t i = 0;
             while (i < sizeof(awake_steps) && awake_steps[i] != s.awake_seconds) ++i;
             s.awake_seconds = awake_steps[(i + 1) % sizeof(awake_steps)];
             break;
         }
-        case 4: s.touch_wake = !s.touch_wake; break;
-        case 5: s.video_dither = !s.video_dither; break;
-        case 6: s.sound = (uint8_t)((s.sound + 1) % (SETTINGS_SOUND_MAX + 1)); break;
-        case 7: touch_test(); continue;
+        case 7: s.touch_wake = !s.touch_wake; break;
+        case 9: touch_test(); continue;
         }
         settings_save(&s);
     }
@@ -274,19 +348,26 @@ static void home(void)
 {
     unsigned selected = 0;
     for (;;) {
-        static const char *const items[] = {"PHOTO FRAME", "PHOTOS", "VIDEOS", "SETTINGS", "TURN OFF"};
-        const int choice = ui_menu("INKFRAME", items, 5, &selected, false, settings_get()->awake_seconds * 3000);
+        static const ui_entry_t items[] = {
+            UI_GO("PHOTO FRAME", UI_ICON_FRAME),
+            UI_GO("PHOTOS", UI_ICON_PHOTOS),
+            UI_GO("VIDEOS", UI_ICON_VIDEO),
+            UI_GO("SETTINGS", UI_ICON_SETTINGS),
+        };
+        const int choice = ui_list("INKFRAME", items, 4, &selected, UI_FOOTER_DANGER, "TURN OFF",
+                                   settings_get()->awake_seconds * 3000);
         input_wait_release();
         switch (choice) {
         case UI_FAILED: fail_and_restart(); break;
-        case UI_TIMEOUT: case UI_BACK: case 0:
+        case UI_TIMEOUT: case UI_BACK:
             /* Idle in the menu: become a photo frame again. */
             photo_frame(STEP_SHOW, choice == UI_TIMEOUT);
             break;
+        case 0: frame_menu(); break;
         case 1: choose_photo(); break;
         case 2: if (!video_player_select()) fail_and_restart(); break;
         case 3: settings_menu(); break;
-        case 4: sleep_with_message("OFF", "PHOTOS AND SLIDESHOW PAUSED");
+        case UI_FOOTER: sleep_with_message("OFF", "PHOTOS AND SLIDESHOW PAUSED");
         }
     }
 }

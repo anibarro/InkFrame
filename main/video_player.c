@@ -421,7 +421,7 @@ bool video_player_select(void)
     unsigned selected = 0;
     bool ok = true;
     while (ok) {
-        const int choice = ui_menu("VIDEOS", items, (unsigned)videos.count, &selected, true,
+        const int choice = ui_menu("VIDEOS", items, (unsigned)videos.count, &selected,
                                    settings_get()->awake_seconds * 1000 * 3);
         if (choice == UI_FAILED) { ok = false; break; }
         if (choice < 0) break;

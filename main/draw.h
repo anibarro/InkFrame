@@ -7,6 +7,7 @@
 #define DRAW_SIZE 200
 #define DRAW_ROW_BYTES 25
 
+void draw_pixel(uint8_t *frame, int x, int y, bool black);
 void draw_fill(uint8_t *frame, bool black);
 void draw_rect(uint8_t *frame, int x, int y, int w, int h, bool black);
 /* 5x7 glyphs on a 6x8 grid at `scale`; lower case is drawn as upper case. Clipped to the panel. */

@@ -35,7 +35,7 @@ static const uint8_t *glyph(char c)
     return blank;
 }
 
-static void pixel(uint8_t *frame, int x, int y, bool black)
+void draw_pixel(uint8_t *frame, int x, int y, bool black)
 {
     if (x < 0 || y < 0 || x >= DRAW_SIZE || y >= DRAW_SIZE) return;
     uint8_t *byte = &frame[y * DRAW_ROW_BYTES + x / 8];
@@ -47,7 +47,7 @@ void draw_fill(uint8_t *frame, bool black) { memset(frame, black ? 0x00 : 0xff, 
 
 void draw_rect(uint8_t *frame, int x, int y, int w, int h, bool black)
 {
-    for (int yy = y; yy < y + h; ++yy) for (int xx = x; xx < x + w; ++xx) pixel(frame, xx, yy, black);
+    for (int yy = y; yy < y + h; ++yy) for (int xx = x; xx < x + w; ++xx) draw_pixel(frame, xx, yy, black);
 }
 
 void draw_text(uint8_t *frame, int x, int y, const char *text, unsigned scale, bool black)
@@ -57,7 +57,7 @@ void draw_text(uint8_t *frame, int x, int y, const char *text, unsigned scale, b
         for (int col = 0; col < 5; ++col) for (int row = 0; row < 8; ++row)
             if (g[col] & (1u << row))
                 for (unsigned dy = 0; dy < scale; ++dy) for (unsigned dx = 0; dx < scale; ++dx)
-                    pixel(frame, x + col * (int)scale + (int)dx, y + row * (int)scale + (int)dy, black);
+                    draw_pixel(frame, x + col * (int)scale + (int)dx, y + row * (int)scale + (int)dy, black);
     }
 }
 
