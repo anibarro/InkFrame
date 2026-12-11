@@ -51,21 +51,25 @@ A photo stays on screen with the board in deep sleep. Pressing a button wakes it
 
 Pressing BOOT or PWR while the board is asleep also steps to the next or previous photo. After the **AWAKE** time with no input (20 seconds by default), the board goes back to sleep and the photo stays on screen.
 
-With **SLIDESHOW** turned on, the board wakes up by itself at that interval, shows the next photo, and goes straight back to sleep.
+With **SLIDES** turned on (photo frame page), the board wakes up by itself at that interval, shows the next photo, and goes straight back to sleep.
 
 ### Menus
 
-BOOT moves down and PWR selects. Holding BOOT moves up, and pressing both buttons goes back. On the touch screen, tap an item to select it, swipe up or down to change page, and long-press or tap the title to go back.
+Every screen has the same layout: a title bar, a list of big rows (about four at a time), and a button bar at the bottom. BOOT moves down and PWR selects. Holding BOOT moves up, and pressing both buttons goes back. On the touch screen, tap a row to pick it, swipe up or down to change page, and swipe right or long-press to go back. When a list has more than one page, the bottom bar also has up and down arrow buttons next to **< BACK**.
+
+<img src="docs/screenshots/home.png" width="240" alt="Home menu"> <img src="docs/screenshots/photo-frame.png" width="240" alt="Photo frame page"> <img src="docs/screenshots/frame-photos.png" width="240" alt="Choosing the photos in the frame">
 
 The **Home** menu has these items:
 
-- **PHOTO FRAME**: goes back to the photo that was last shown.
-- **PHOTOS**: pick a photo from a list.
+- **PHOTO FRAME**: opens the photo frame page (see below).
+- **PHOTOS**: pick one photo from a list to show it.
 - **VIDEOS**: pick a video to play.
 - **SETTINGS**: see the table below.
-- **TURN OFF**: shows "OFF" and sleeps with no slideshow until you press a button.
+- **TURN OFF**: the dashed button at the bottom. It shows "OFF" and sleeps with no slideshow until you press a button.
 
 If you leave the Home menu idle, the board turns back into a photo frame and goes to sleep.
+
+The **photo frame page** has **SHOW PHOTOS** (starts the frame), **SLIDES** (how often the sleeping frame wakes up by itself to show the next photo: OFF, 1, 5, 15, 30 min, 1, 3, 12, 24 h) and **PHOTOS** (how many photos are in the frame, for example 12/20). Tapping PHOTOS opens a list where each photo has a switch, plus **ALL IN** and **ALL OUT**. Photos you take out are not shown by the frame, its slideshow or the next/previous taps; the PHOTOS list on the Home menu still shows all of them. The photos taken out are saved by name in `inkframe.txt` at the root of the SD card, so the choice stays with the card. New photos are in the frame by default.
 
 ### Video controls
 
@@ -79,18 +83,23 @@ If you leave the Home menu idle, the board turns back into a photo frame and goe
 
 ### Settings
 
+Settings has three pages: Picture, System and Tools.
+
+<img src="docs/screenshots/settings-picture.png" width="240" alt="Settings, Picture page"> <img src="docs/screenshots/settings-system.png" width="240" alt="Settings, System page"> <img src="docs/screenshots/settings-tools.png" width="240" alt="Settings, Tools page">
+
+Tap a setting to change it to the next value.
+
 | Setting | Values | Notes |
 | --- | --- | --- |
-| SLIDESHOW | OFF, 1, 5, 15, 30 min, 1, 3, 12, 24 h | How often the board wakes up by itself to show the next photo. |
-| PHOTOS | BLACK+WHITE, 4 GRAYS | Black and white uses the panel's stock refresh and gives the cleanest picture. 4 GRAYS uses the driver's grayscale mode and shows smoother tones. |
-| FIT | FILL SCREEN, WHOLE PHOTO | FILL SCREEN crops the photo to the square screen. WHOLE PHOTO shows all of it, with white bars. |
-| AWAKE | 10 to 120 s | How long the board stays awake after the last input. |
-| TOUCH WAKE | OFF, ON | With this on, a touch wakes the board too. The touch chip stays powered during sleep, which uses more battery. |
-| VIDEO | 4 GRAYS, DITHERED | How 2-bit videos are shown. |
+| PHOTO | B+W, 4 GRAYS | Black and white uses the panel's stock refresh and gives the cleanest picture. 4 GRAYS uses the driver's grayscale mode and shows smoother tones. |
+| FIT | FILL, WHOLE | FILL crops the photo to the square screen. WHOLE shows all of it, with white bars. |
+| VIDEO | GRAYS, DITHER | How 2-bit videos are shown. |
 | SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. OFF leaves the sound chip powered down. |
-| TOUCH TEST | | Shows where taps land, to check the touch orientation. |
+| AWAKE | 10 to 120 s | How long the board stays awake after the last input. |
+| TOUCH WAKE | switch | With this on, a touch wakes the board too. The touch chip stays powered during sleep, which uses more battery. |
+| TOUCH TEST | | Shows where taps land, to check the touch orientation. Tap BACK to leave. |
 
-Settings are saved in flash.
+The slideshow interval is on the photo frame page. Settings are saved in flash.
 
 ## Touch orientation
 
