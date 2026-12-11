@@ -74,9 +74,34 @@ jobs:
           name: ${{ matrix.asset }}
           path: tools/studio/dist/${{ matrix.asset }}
 
+  firmware:
+    runs-on: ubuntu-latest
+    container: espressif/idf:release-v6.1
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . $IDF_PATH/export.sh
+          idf.py build
+          cd build
+          python -m esptool --chip esp32s3 merge-bin -o "$GITHUB_WORKSPACE/inkframe-firmware.bin" "@flash_args"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inkframe-firmware.bin
+          path: inkframe-firmware.bin
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, firmware]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -98,6 +123,7 @@ jobs:
           - Windows: `inkframe-studio-windows-x64.exe`
           - Mac: `inkframe-studio-macos-apple-silicon` (M1 and later) or `inkframe-studio-macos-intel`
           - Linux: `inkframe-studio-linux-x64`
+          - Board firmware: `inkframe-firmware.bin`. Flash it with `python -m esptool --chip esp32s3 write_flash 0x0 inkframe-firmware.bin` (or any ESP flash tool, at offset 0).
 
           **Videos need [ffmpeg](https://ffmpeg.org).** On Windows: `winget install Gyan.FFmpeg`; on Mac: `brew install ffmpeg`; on Linux: your package manager.
 
