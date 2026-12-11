@@ -13,6 +13,8 @@ const MOTION: f32 = 0.08; // reflectance change that counts as real motion, not 
 pub enum Dither {
     Bayer4,
     Bayer8,
+    /// No pattern at all: every pixel takes the nearest panel level.
+    None,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -413,9 +415,13 @@ pub struct Quantizer {
 impl Quantizer {
     pub fn new(s: &VideoSettings, panel: &Panel, height: usize) -> Self {
         let levels = if s.bits == 1 { vec![0.0, 1.0] } else { vec![0.0, panel.dark, panel.light, 1.0] };
-        let n = if s.dither == Dither::Bayer4 { 4 } else { 8 };
-        let base = bayer(n);
-        let thr = (0..height * PANEL).map(|i| (base[(i / PANEL % n) * n + i % PANEL % n] + 0.5) / (n * n) as f32).collect();
+        let thr = if s.dither == Dither::None {
+            vec![0.5; height * PANEL]
+        } else {
+            let n = if s.dither == Dither::Bayer4 { 4 } else { 8 };
+            let base = bayer(n);
+            (0..height * PANEL).map(|i| (base[(i / PANEL % n) * n + i % PANEL % n] + 0.5) / (n * n) as f32).collect()
+        };
         Quantizer { levels, thr, stability: s.stability, previous: None, gamma: panel.gamma }
     }
 
@@ -606,6 +612,19 @@ mod tests {
         let n2 = out.iter().filter(|&&l| l == 2).count();
         assert_eq!(n1 + n2, out.len());
         assert!((n1 as i32 - n2 as i32).abs() <= (out.len() / 16) as i32, "{n1} {n2}");
+    }
+
+    #[test]
+    fn no_dither_picks_the_nearest_level() {
+        let s = VideoSettings { stability: 0.0, dither: Dither::None, ..Default::default() };
+        let panel = Panel::default();
+        let mut q = Quantizer::new(&s, &panel, 8);
+        // Just under and over the middle of the two grays, in reflectance: all one gray, then all the other.
+        let mid = (panel.dark + panel.light) / 2.0;
+        let under = vec![(mid - 0.02).powf(1.0 / panel.gamma); 8 * PANEL];
+        let over = vec![(mid + 0.02).powf(1.0 / panel.gamma); 8 * PANEL];
+        assert!(q.apply(&under).iter().all(|&l| l == 1));
+        assert!(q.apply(&over).iter().all(|&l| l == 2));
     }
 
     #[test]

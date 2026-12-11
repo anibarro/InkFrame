@@ -75,12 +75,12 @@ fn cli(args: &[String]) -> Result<(), String> {
         [kind, input, output, rest @ ..] if kind == "photo" => {
             let p = photo::load(Path::new(input))?;
             let jpeg = photo::encode_jpeg(&p.compose(&PhotoSettings::default()));
-            let png = photo::encode_exact_png(&photo::board_shades(&jpeg, rest.first().is_some_and(|g| g == "gray"), &Panel::default()));
+            let png = photo::encode_exact_png(&photo::board_shades(&jpeg, rest.contains(&"gray".to_string()), rest.contains(&"solid".to_string()), &Panel::default()));
             std::fs::write(output, jpeg).and_then(|_| std::fs::write(Path::new(output).with_extension("png"), png)).map_err(|e| e.to_string())
         }
         [kind, input, output, rest @ ..] if kind == "preview" => {
             let jpeg = std::fs::read(input).map_err(|e| e.to_string())?;
-            let view = photo::board_view(&jpeg, rest.first().is_some_and(|g| g == "gray"), &Panel::default());
+            let view = photo::board_view(&jpeg, rest.contains(&"gray".to_string()), rest.contains(&"solid".to_string()), &Panel::default());
             let look = Look::panel();
             let rgb: Vec<u8> = view.iter().flat_map(|&r| look.rgb(r)).collect();
             let img = image::RgbImage::from_raw(PANEL as u32, PANEL as u32, rgb).unwrap();
@@ -97,7 +97,7 @@ fn cli(args: &[String]) -> Result<(), String> {
             eprintln!("{wrong} of {checked} measured pixels differ from the plan after the board's processing");
             std::fs::write(output, jpeg).map_err(|e| e.to_string())
         }
-        _ => Err("usage: inkframe-studio [video IN OUT.ibv [fps] [bits] | photo IN OUT.jpg [gray] | preview IN.jpg OUT.png [gray] | calibration OUT.jpg | FILES...]".into()),
+        _ => Err("usage: inkframe-studio [video IN OUT.ibv [fps] [bits] | photo IN OUT.jpg [gray] [solid] | preview IN.jpg OUT.png [gray] [solid] | calibration OUT.jpg | FILES...]".into()),
     }
 }
 
@@ -168,6 +168,7 @@ struct App {
     output: Option<PathBuf>,
     panel: Panel,
     board_photo_gray: bool,
+    photo_solid: bool,
     board_video_dither: bool,
     look: Look,
     shared: Arc<Mutex<Shared>>,
@@ -176,7 +177,7 @@ struct App {
     panel_tex: TextureHandle,
     source_tex: TextureHandle,
     source_for: Option<u64>,
-    photo_key: Option<(u64, PhotoSettings, Panel, bool)>,
+    photo_key: Option<(u64, PhotoSettings, Panel, bool, bool)>,
     // Video preview: the scaled source frames, and what the board shows for them.
     clip: Option<(ClipKey, video::Clip)>,
     clip_wanted: Option<ClipKey>,
@@ -205,6 +206,7 @@ impl App {
             output: None,
             panel: Panel::default(),
             board_photo_gray: false,
+            photo_solid: false,
             board_video_dither: false,
             look: Look::panel(),
             shared: Arc::default(),
@@ -354,7 +356,7 @@ impl App {
             let work = match &item.kind {
                 Kind::Photo(p, s) => {
                     let jpeg = photo::encode_jpeg(&p.compose(s));
-                    let png = photo::encode_exact_png(&photo::board_shades(&jpeg, self.board_photo_gray, &self.panel));
+                    let png = photo::encode_exact_png(&photo::board_shades(&jpeg, self.board_photo_gray, self.photo_solid, &self.panel));
                     Work::Photo { jpeg, png }
                 }
                 Kind::Video(src, s) => Work::Video { input: item.path.clone(), source: src.clone(), settings: *s, title: stem },
@@ -582,6 +584,10 @@ impl App {
                 ui.label("Board setting (Settings › PHOTO)");
                 changed |= ui.radio_value(&mut self.board_photo_gray, false, "Black and white (board default)").changed();
                 changed |= ui.radio_value(&mut self.board_photo_gray, true, "Four grays").changed();
+                changed |= ui
+                    .checkbox(&mut self.photo_solid, "No dither: solid colors only")
+                    .on_hover_text("Every pixel takes the nearest panel shade, with no dots mixed in. Cleaner, but flatter, and gradients show as bands.")
+                    .changed();
             }
             Kind::Video(src, s) => {
                 ui.heading("Video");
@@ -599,6 +605,15 @@ impl App {
                         changed = true;
                     }
                 });
+                let mut solid = s.dither == video::Dither::None;
+                if ui
+                    .checkbox(&mut solid, "No dither: solid colors only")
+                    .on_hover_text("Every pixel takes the nearest panel shade, with no dots mixed in. Cleaner and smaller, but gradients show as bands.")
+                    .changed()
+                {
+                    s.dither = if solid { video::Dither::None } else if s.bits == 1 { video::Dither::Bayer8 } else { video::Dither::Bayer4 };
+                    changed = true;
+                }
                 let mut fps = s.fps as f32;
                 if slider(ui, &mut fps, 5.0..=30.0, "Frames a second", "Lower ghosts less and makes smaller files") {
                     s.fps = fps.round() as u32;
@@ -759,10 +774,10 @@ impl App {
                     self.source_for = Some(id);
                     self.photo_key = None;
                 }
-                let key = (id, *s, self.panel, self.board_photo_gray);
+                let key = (id, *s, self.panel, self.board_photo_gray, self.photo_solid);
                 if self.photo_key != Some(key) {
                     let jpeg = photo::encode_jpeg(&p.compose(s));
-                    let view = photo::board_view(&jpeg, self.board_photo_gray, &self.panel);
+                    let view = photo::board_view(&jpeg, self.board_photo_gray, self.photo_solid, &self.panel);
                     self.photo_key = Some(key);
                     let rgb: Vec<u8> = view.iter().flat_map(|&r| self.look.rgb(r)).collect();
                     self.panel_tex.set(ColorImage::from_rgb([PANEL, PANEL], &rgb), TextureOptions::NEAREST);

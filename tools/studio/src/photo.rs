@@ -158,15 +158,15 @@ pub fn encode_jpeg(gray: &[u8]) -> Vec<u8> {
 }
 
 /// The picture the board shows for this JPEG: one reflectance (0 black .. 1 white) per pixel.
-pub fn board_view(jpeg: &[u8], gray_mode: bool, panel: &Panel) -> Vec<f32> {
+pub fn board_view(jpeg: &[u8], gray_mode: bool, solid: bool, panel: &Panel) -> Vec<f32> {
     let mut g = image::load_from_memory(jpeg).map(|i| i.to_luma8().into_raw()).unwrap_or_else(|_| vec![255; PIXELS]);
     g.resize(PIXELS, 255);
     enhance(&mut g);
     if gray_mode {
         let levels = [1.0, panel.light, panel.dark, 0.0]; // the board's codes: 0 white .. 3 black
-        diffuse(&g, &levels).into_iter().map(|c| levels[c as usize]).collect()
+        diffuse(&g, &levels, !solid).into_iter().map(|c| levels[c as usize]).collect()
     } else {
-        diffuse(&g, &[0.0, 1.0]).into_iter().map(|c| c as f32).collect()
+        diffuse(&g, &[0.0, 1.0], !solid).into_iter().map(|c| c as f32).collect()
     }
 }
 
@@ -216,7 +216,8 @@ pub fn enhance(g: &mut [u8]) {
 }
 
 /// The board's serpentine Floyd-Steinberg in linear reflectance; returns an index into `levels`.
-pub fn diffuse(gray: &[u8], levels: &[f32]) -> Vec<u8> {
+/// Without `spread` there is no diffusion: every pixel takes the nearest level, so only solid colors remain.
+pub fn diffuse(gray: &[u8], levels: &[f32], spread: bool) -> Vec<u8> {
     let linear: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
     let mut rows = [[0f32; PANEL + 2]; 2];
     let mut codes = vec![0u8; PIXELS];
@@ -234,6 +235,9 @@ pub fn diffuse(gray: &[u8], levels: &[f32]) -> Vec<u8> {
                 }
             }
             codes[y * PANEL + x] = best as u8;
+            if !spread {
+                continue;
+            }
             let e = v - levels[best];
             let (ahead, behind) = if right { (x + 2, x) } else { (x, x + 2) };
             rows[c][ahead] += e * 7.0 / 16.0;
@@ -253,12 +257,25 @@ mod tests {
     fn diffusion_keeps_the_average() {
         let flat = vec![128u8; PIXELS];
         let want = srgb_to_linear(128.0 / 255.0);
-        let bw = diffuse(&flat, &[0.0, 1.0]);
+        let bw = diffuse(&flat, &[0.0, 1.0], true);
         let mean = bw.iter().map(|&c| c as f32).sum::<f32>() / PIXELS as f32;
         assert!((mean - want).abs() < 0.01, "{mean} vs {want}");
         let levels = [1.0, 0.42, 0.12, 0.0];
-        let mean = diffuse(&flat, &levels).iter().map(|&c| levels[c as usize]).sum::<f32>() / PIXELS as f32;
+        let mean = diffuse(&flat, &levels, true).iter().map(|&c| levels[c as usize]).sum::<f32>() / PIXELS as f32;
         assert!((mean - want).abs() < 0.01, "{mean} vs {want}");
+    }
+
+    #[test]
+    fn without_spreading_every_pixel_takes_the_nearest_shade() {
+        let gradient: Vec<u8> = (0..PIXELS).map(|i| (i % PANEL * 255 / (PANEL - 1)) as u8).collect();
+        let levels = [1.0, 0.42, 0.12, 0.0];
+        let solid = diffuse(&gradient, &levels, false);
+        // The same column gives the same shade in every row: no pattern, only bands.
+        for row in solid.chunks(PANEL) {
+            assert_eq!(row, &solid[..PANEL]);
+        }
+        assert!(solid.iter().all(|&c| c < 4));
+        assert!(solid[..PANEL].windows(2).all(|w| w[0] >= w[1]), "darker toward the right, never back");
     }
 
     #[test]
@@ -398,14 +415,14 @@ pub fn calibration_png(panel: &Panel) -> Vec<u8> {
 
 /// What the board shows for a JPEG, in the panel's own shades as an exact PNG stores them: 0 black,
 /// 85 dark gray, 170 light gray, 255 white (black and white only, when not in four-gray mode).
-pub fn board_shades(jpeg: &[u8], gray_mode: bool, panel: &Panel) -> Vec<u8> {
+pub fn board_shades(jpeg: &[u8], gray_mode: bool, solid: bool, panel: &Panel) -> Vec<u8> {
     let mut g = image::load_from_memory(jpeg).map(|i| i.to_luma8().into_raw()).unwrap_or_else(|_| vec![255; PIXELS]);
     g.resize(PIXELS, 255);
     enhance(&mut g);
     if gray_mode {
-        diffuse(&g, &[1.0, panel.light, panel.dark, 0.0]).into_iter().map(|c| (3 - c) * 85).collect()
+        diffuse(&g, &[1.0, panel.light, panel.dark, 0.0], !solid).into_iter().map(|c| (3 - c) * 85).collect()
     } else {
-        diffuse(&g, &[0.0, 1.0]).into_iter().map(|c| c * 255).collect()
+        diffuse(&g, &[0.0, 1.0], !solid).into_iter().map(|c| c * 255).collect()
     }
 }
 
@@ -443,7 +460,7 @@ pub fn board_codes(jpeg: &[u8], panel: &Panel) -> Vec<u8> {
     let mut g = image::load_from_memory(jpeg).map(|i| i.to_luma8().into_raw()).unwrap_or_else(|_| vec![255; PIXELS]);
     g.resize(PIXELS, 255);
     enhance(&mut g);
-    diffuse(&g, &[1.0, panel.light, panel.dark, 0.0])
+    diffuse(&g, &[1.0, panel.light, panel.dark, 0.0], true)
 }
 
 #[cfg(test)]
