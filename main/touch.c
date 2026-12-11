@@ -48,6 +48,7 @@ static void touch_task(void *unused)
     bool down = false, held = false;
     int x0 = 0, y0 = 0, x = 0, y = 0;
     int64_t since = 0, quiet_until = 0;
+    int failures = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));
         const int64_t now = esp_timer_get_time();
@@ -57,7 +58,12 @@ static void touch_task(void *unused)
         bool ok;
         int px, py;
         const bool contact = read_point(&px, &py, &ok);
-        if (!ok) { down = false; quiet_until = now + 500000; continue; } /* still booting after power-up */
+        if (!ok) {
+            down = false; quiet_until = now + 500000; /* still booting after power-up */
+            if (++failures == 6) board_i2c_trouble(); /* never answers: perhaps the bus needs the codec rail's pull-ups */
+            continue;
+        }
+        failures = 0;
         if (contact) {
             input_touch_activity();
             if (!down) { down = true; held = false; x0 = x = px; y0 = y = py; since = now; continue; }

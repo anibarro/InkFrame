@@ -23,7 +23,16 @@ bool board_touch_powered(void);
 
 /* Sound on first use: the codec start takes a few hundred milliseconds that a photo wake should not pay. */
 esp_err_t board_audio_start(void);
+/* Shuts the sound chip down and cuts its power again (unless the I2C bus needed the rail). */
+void board_audio_stop(void);
+/* The I2C devices did not answer with the codec rail off: powers the rail (and its pull-ups) for this wake. */
+void board_i2c_trouble(void);
 
 /* Deep sleep with the panel already closed and the card unmounted. Wakes on BOOT or PWR, on touch if
  * touch_wake, and after timer_seconds if nonzero. Does not return. */
 void board_deep_sleep(uint32_t timer_seconds, bool touch_wake) __attribute__((noreturn));
+
+/* A real power-off: releases the battery latch so the battery is disconnected once the PWR button is up; the
+ * panel keeps its picture without power. Pressing PWR turns the board on again. Returns only if the board is
+ * still powered afterwards (USB power, which the latch cannot cut), with everything as before. */
+bool board_power_off(void);

@@ -95,6 +95,7 @@ bool input_wait(input_event_t *event, int32_t timeout_ms)
 }
 
 void input_flush(void) { xQueueReset(queue); }
+bool input_pending(void) { return queue && uxQueueMessagesWaiting(queue) > 0; }
 
 void input_wait_release(void)
 {

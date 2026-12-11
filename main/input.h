@@ -27,6 +27,8 @@ esp_err_t input_start(void);
 bool input_wait(input_event_t *event, int32_t timeout_ms);
 void input_post(const input_event_t *event);
 void input_flush(void);
+/* True if events are already waiting: a screen about to be drawn may be out of date. */
+bool input_pending(void);
 /* Waits until both buttons are up, then drops queued events. */
 void input_wait_release(void);
 /* esp_timer time of the last button or touch activity. */

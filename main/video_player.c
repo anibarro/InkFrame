@@ -444,10 +444,12 @@ bool video_player_select(void)
         input_wait_release();
         const end_t end = play(title, P.h.bits == 2 && !settings_get()->video_dither);
         close_video();
+        board_audio_stop(); /* the sound chip is only powered while a video plays */
         if (end == END_FINISHED && (unsigned)choice + 1 < videos.count) selected = (unsigned)choice + 1;
         if (screen_failed()) { ok = false; break; }
         if (end == END_ERROR) ok = ui_notice("VIDEO ERROR", "PLAYBACK STOPPED", "CHECK CARD AND FILE", 10000);
     }
+    board_audio_stop();
     heap_caps_free(items);
     storage_free(&videos);
     return ok && !screen_failed();

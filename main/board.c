@@ -12,7 +12,7 @@
 
 static const char *TAG = "board";
 static i2c_master_bus_handle_t bus;
-static bool audio_started, touch_on;
+static bool audio_started, touch_on, rail_needed; /* rail_needed: the I2C bus failed without the codec rail */
 
 static void output(gpio_num_t pin, int level)
 {
@@ -42,9 +42,10 @@ board_wake_t board_init(bool touch_power)
     if (error) ESP_LOGE(TAG, "battery latch: %s", esp_err_to_name(error));
     static const gpio_num_t wake_pins[] = {WS154_BTN_BOOT, WS154_BTN_PWR, BOARD_TP_INT};
     for (size_t i = 0; i < sizeof(wake_pins) / sizeof(wake_pins[0]); ++i) rtc_gpio_deinit(wake_pins[i]);
-    /* Codec rail on (active low): the I2C pull-ups hang off it. Amplifier off until a video plays. */
+    /* The sound chip stays unpowered (rail high, active low) until a video with sound plays; the I2C bus
+     * uses its own internal pull-ups meanwhile. board_i2c_trouble turns the rail on again if that is not enough. */
     output(WS154_AMP_ENABLE, 0);
-    output(WS154_CODEC_RAIL, 0);
+    output(WS154_CODEC_RAIL, 1);
     output(BOARD_TP_RST, 1);
     gpio_hold_dis(WS154_AMP_ENABLE);
     gpio_hold_dis(WS154_CODEC_RAIL);
@@ -76,15 +77,34 @@ void board_touch_power(bool on)
 
 bool board_touch_powered(void) { return touch_on; }
 
+void board_i2c_trouble(void)
+{
+    if (rail_needed) return;
+    rail_needed = true;
+    output(WS154_CODEC_RAIL, 0);
+    ESP_LOGW(TAG, "BOARD_RAIL_FALLBACK,the I2C bus needs the codec rail's pull-ups");
+}
+
+void board_audio_stop(void)
+{
+    if (audio_started) game_audio_shutdown();
+    audio_started = false;
+    output(WS154_AMP_ENABLE, 0);
+    if (!rail_needed) output(WS154_CODEC_RAIL, 1);
+}
+
 esp_err_t board_audio_start(void)
 {
     if (audio_started) return ESP_OK;
-    /* The rail stays on while awake (the I2C pull-ups need it), so the audio component must not switch it. */
+    /* Power the sound chip for as long as the video plays; board_audio_stop cuts it again. This code switches
+     * the rail itself, so the audio component must not. */
+    output(WS154_CODEC_RAIL, 0);
+    vTaskDelay(pdMS_TO_TICKS(30));
     game_audio_config_t config = GAME_AUDIO_CONFIG_DEFAULT;
     config.rail = -1;
     esp_err_t error = game_audio_configure(&config);
     if (!error) error = game_audio_init(VIDEO_AUDIO_RATE);
-    if (error) ESP_LOGW(TAG, "AUDIO_UNAVAILABLE,error,%s", esp_err_to_name(error));
+    if (error) { ESP_LOGW(TAG, "AUDIO_UNAVAILABLE,error,%s", esp_err_to_name(error)); board_audio_stop(); }
     else audio_started = true;
     return error;
 }
@@ -126,4 +146,25 @@ void board_deep_sleep(uint32_t timer_seconds, bool touch_wake)
     if (timer_seconds) esp_sleep_enable_timer_wakeup((uint64_t)timer_seconds * 1000000ULL);
     ESP_LOGI(TAG, "BOARD_SLEEP,timer_s,%u,touch_wake,%d", (unsigned)timer_seconds, touch_wake);
     esp_deep_sleep_start();
+}
+
+bool board_power_off(void)
+{
+    if (audio_started) game_audio_shutdown();
+    audio_started = false;
+    output(WS154_AMP_ENABLE, 0);
+    output(WS154_CODEC_RAIL, 1);
+    board_touch_power(false);
+    /* Both buttons up: PWR held would keep the battery connected, BOOT would have nothing to do with it. */
+    ws154_power_wait_released(WS154_BTN_BOOT);
+    ws154_power_wait_released(WS154_BTN_PWR);
+    ESP_LOGI(TAG, "BOARD_POWER_OFF");
+    gpio_hold_dis(WS154_BATTERY_LATCH);
+    gpio_set_level(WS154_BATTERY_LATCH, 0);
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    /* Still running: USB is powering the board. */
+    ESP_LOGW(TAG, "BOARD_POWER_OFF_FAILED,still powered");
+    ws154_power_latch_on(WS154_BATTERY_LATCH);
+    output(WS154_CODEC_RAIL, 0);
+    return false;
 }

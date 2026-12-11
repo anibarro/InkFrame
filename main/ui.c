@@ -301,11 +301,15 @@ int ui_list(const char *title, const ui_entry_t *entries, unsigned count, unsign
     if (sel < count && !selectable(&entries[sel])) sel = first_pickable(entries, count, sel, count);
     unsigned first = page_start_of(entries, count, sel < count ? sel : (count ? count - 1 : 0));
     screen_set_mode(DISPLAY_STANDARD);
+    unsigned shown = first; /* the page on the panel: taps are meant for what the person saw */
     for (bool redraw = true;;) {
-        if (redraw) {
+        /* A refresh takes over half a second, so presses pile up behind it. Draw only once they are all handled,
+         * instead of one refresh for each. */
+        if (redraw && !input_pending()) {
             draw_list(title, entries, count, sel, first, footer, footer_label);
             if (!screen_show()) return UI_FAILED;
             redraw = false;
+            shown = first;
         }
         input_event_t e;
         const int64_t until = idle_ms < 0 ? INT64_MAX : esp_timer_get_time() + (int64_t)idle_ms * 1000;
@@ -315,6 +319,7 @@ int ui_list(const char *title, const ui_entry_t *entries, unsigned count, unsign
             return UI_TIMEOUT;
         }
         const unsigned end = page_end(entries, count, first), pages = page_count(entries, count);
+        const unsigned shown_end = page_end(entries, count, shown);
         switch (e.type) {
         case IN_BOOT: case IN_BOOT_HOLD: {
             sel = step(entries, count, sel, e.type == IN_BOOT ? 1 : -1);
@@ -338,7 +343,7 @@ int ui_list(const char *title, const ui_entry_t *entries, unsigned count, unsign
             }
             if (e.y < UI_HEAD_H) { if (footer == UI_FOOTER_BACK) return UI_BACK; break; }
             int y = VIEW_Y;
-            for (unsigned i = first; i < end; ++i) {
+            for (unsigned i = shown; i < shown_end; ++i) {
                 const int h = entry_h(&entries[i]);
                 if (e.y >= y && e.y < y + h) {
                     if (!selectable(&entries[i])) break;

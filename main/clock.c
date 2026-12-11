@@ -1,6 +1,8 @@
 #include "clock.h"
 #include "board.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <sys/time.h>
 
 /* PCF85063: Control_1 (0x00) bit 5 is STOP; 0x04..0x0A hold BCD seconds (bit 7 set: the oscillator
@@ -46,6 +48,15 @@ void clock_init(void)
     esp_err_t error = i2c_master_transmit_receive(rtc, &reg, 1, &control, 1, 100);
     reg = REG_SECONDS;
     if (!error) error = i2c_master_transmit_receive(rtc, &reg, 1, t, 7, 100);
+    if (error) {
+        /* No answer with the codec rail off: the bus may need the rail's pull-ups. */
+        board_i2c_trouble();
+        vTaskDelay(pdMS_TO_TICKS(30));
+        reg = REG_CONTROL_1;
+        error = i2c_master_transmit_receive(rtc, &reg, 1, &control, 1, 100);
+        reg = REG_SECONDS;
+        if (!error) error = i2c_master_transmit_receive(rtc, &reg, 1, t, 7, 100);
+    }
     if (error) { ESP_LOGW(TAG, "CLOCK_RTC_ABSENT,%s", esp_err_to_name(error)); return; }
     const bool hours_ok = (control & CONTROL_12H) ? false : bcd_ok(t[2] & 0x3f, 23);
     if ((t[0] & SECONDS_OS) || (control & CONTROL_STOP) || !bcd_ok(t[0] & 0x7f, 59) || !bcd_ok(t[1] & 0x7f, 59) || !hours_ok ||

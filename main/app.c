@@ -56,6 +56,17 @@ static void sleep_with_message(const char *title, const char *line)
     board_deep_sleep(0, settings_get()->touch_wake);
 }
 
+/* TURN OFF: really off on the battery (the panel keeps the picture); on USB the board cannot cut its own
+ * power, so it sleeps instead, and says so. */
+static void power_off(void)
+{
+    if (!screen_message("OFF", "PRESS PWR TO TURN ON", "HOLD IT FOR 2 SECONDS", "")) fail_and_restart();
+    screen_close();
+    storage_unmount();
+    board_power_off();
+    sleep_with_message("SLEEPING", "USB POWER KEEPS IT ON");
+}
+
 /* "name.png" for "name.jpg" or "name.jpeg"; false for any other name. */
 static bool png_twin(const char *name, char *out, size_t size)
 {
@@ -267,7 +278,7 @@ static void set_time(void)
     int field = F_HOUR;
     screen_set_mode(DISPLAY_STANDARD);
     for (bool redraw = true;;) {
-        if (redraw) {
+        if (redraw && !input_pending()) { /* handle presses that piled up behind the last refresh first */
             uint8_t *f = screen_frame();
             draw_fill(f, false);
             ui_draw_header(f, "SET TIME");
@@ -460,7 +471,7 @@ static void home(void)
         case 1: choose_photo(); break;
         case 2: if (!video_player_select()) fail_and_restart(); break;
         case 3: settings_menu(); break;
-        case UI_FOOTER: sleep_with_message("OFF", "PHOTOS AND SLIDESHOW PAUSED");
+        case UI_FOOTER: power_off(); break;
         }
     }
 }
