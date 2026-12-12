@@ -7,9 +7,18 @@ It is built on the [esp32-ws154](https://github.com/kuslota/esp32-ws154) display
 > [!WARNING]
 > Videos drive the panel up to 30 times a second with the driver's fast waveforms, as InkBoy does for games. That wears an e-paper panel faster than normal use. Photos use the panel's own stock refresh.
 
+## Download
+
+Ready-made builds are on the [Releases](https://github.com/anibarro/InkFrame/releases) page, made automatically by GitHub for each release:
+
+- `inkframe-firmware.bin`: the whole firmware in one file. Write it at address 0 with `python -m esptool --chip esp32s3 write_flash 0x0 inkframe-firmware.bin`, or without installing anything use [esptool-js](https://espressif.github.io/esptool-js/) (add the file at 0x0 and press Program).
+- InkFrame Studio for Windows, macOS (Apple Silicon and Intel) and Linux. The apps are not signed, so Windows SmartScreen and macOS ask you to confirm the first time you open one.
+
+Every push to `main` also builds the firmware on GitHub, and the `.bin` is kept as an artifact of that run.
+
 ## Build and flash
 
-You need ESP-IDF 5.5 or newer (built and tested against 6.1).
+To build it yourself you need ESP-IDF 5.5 or newer (built and tested against 6.1).
 
 ```sh
 git clone --recursive https://github.com/anibarro/InkFrame.git
@@ -35,7 +44,7 @@ The board decodes baseline JPEGs itself, at any size and the right way up (it re
 python3 tools/photo_prep.py ~/Pictures/holiday /path/to/sdcard/photos
 ```
 
-For a preview of how each photo and video will look on the panel, with cropping and tone controls, use the desktop converter in [tools/studio](tools/studio/README.md).
+For a preview of how each photo and video will look on the panel, with cropping and tone controls, use the desktop converter in [tools/studio](tools/studio/README.md). In four grays it can also dither or, with **No dither: solid colors only**, keep to flat shades.
 
 ## Using it
 
@@ -65,11 +74,15 @@ The **Home** menu has these items:
 - **PHOTOS**: pick one photo from a list to show it.
 - **VIDEOS**: pick a video to play.
 - **SETTINGS**: see the table below.
-- **TURN OFF**: the dashed button at the bottom. It shows "OFF" and sleeps with no slideshow until you press a button.
+- **TURN OFF**: the dashed button at the bottom. On battery it cuts the power completely, so nothing is drawn and the board uses no current; hold PWR for about 2 seconds to turn it on again. On USB power the board cannot cut itself off, so it sleeps with no slideshow until you press a button. The clock may lose its time while the board is off.
+
+The title bar of the Home menu shows the battery charge and the time. On USB without a battery the charge shown is the charger's, not a battery's.
 
 If you leave the Home menu idle, the board turns back into a photo frame and goes to sleep.
 
-The **photo frame page** has **SHOW PHOTOS** (starts the frame), **SLIDES** (how often the sleeping frame wakes up by itself to show the next photo: OFF, 1, 5, 15, 30 min, 1, 3, 12, 24 h) and **PHOTOS** (how many photos are in the frame, for example 12/20). Tapping PHOTOS opens a list where each photo has a switch, plus **ALL IN** and **ALL OUT**. Photos you take out are not shown by the frame, its slideshow or the next/previous taps; the PHOTOS list on the Home menu still shows all of them. The photos taken out are saved by name in `inkframe.txt` at the root of the SD card, so the choice stays with the card. New photos are in the frame by default.
+The **photo frame page** has **SHOW PHOTOS** (starts the frame), **SLIDES** (how often the sleeping frame wakes up by itself to show the next photo: OFF, 1, 5, 15, 30 min, 1, 3, 12, 24 h), **PHOTOS** (how many photos are in the frame, for example 12/20) and **STATUS BAR**. With STATUS BAR on, a thin bar with the battery charge and the time is drawn along the top of each photo. Tapping PHOTOS opens a list where each photo has a switch, plus **ALL IN** and **ALL OUT**. Photos you take out are not shown by the frame, its slideshow or the next/previous taps; the PHOTOS list on the Home menu still shows all of them. The photos taken out are saved by name in `inkframe.txt` at the root of the SD card, so the choice stays with the card. New photos are in the frame by default.
+
+<img src="docs/screenshots/set-time.png" width="240" alt="Set time screen">
 
 ### Video controls
 
@@ -94,12 +107,15 @@ Tap a setting to change it to the next value.
 | PHOTO | B+W, 4 GRAYS | Black and white uses the panel's stock refresh and gives the cleanest picture. 4 GRAYS uses the driver's grayscale mode and shows smoother tones. |
 | FIT | FILL, WHOLE | FILL crops the photo to the square screen. WHOLE shows all of it, with white bars. |
 | VIDEO | GRAYS, DITHER | How 2-bit videos are shown. |
-| SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. OFF leaves the sound chip powered down. |
+| SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. The sound chip is powered only while a video with sound plays, whatever this is set to. |
 | AWAKE | 10 to 120 s | How long the board stays awake after the last input. |
 | TOUCH WAKE | switch | With this on, a touch wakes the board too. The touch chip stays powered during sleep, which uses more battery. |
+| TIME | | Opens the Set Time screen for the board's clock chip (see below). |
 | TOUCH TEST | | Shows where taps land, to check the touch orientation. Tap BACK to leave. |
 
-The slideshow interval is on the photo frame page. Settings are saved in flash.
+The slideshow interval and the status bar are on the photo frame page. Settings are saved in flash.
+
+**Set Time** shows the year, month, day, hour and minute as boxes with **−** and **+** buttons. Tap a box to pick it, then tap the buttons; swiping up or down changes it in bigger steps. With buttons, BOOT adds one, PWR moves to the next box and holding PWR saves. The clock is plain wall-clock time, with no time zones or daylight saving. The chip keeps the time only while a battery is connected, so with USB power alone it loses the time after power-off.
 
 ## Touch orientation
 
@@ -107,7 +123,10 @@ The touch panel reports coordinates in its own orientation. Open **SETTINGS > TO
 
 ## Power
 
-- While a photo is shown, the ESP32-S3 is in deep sleep, the panel supply and codec are off, and only the battery latch is held. The e-paper keeps the picture with no power.
+- While a photo is shown, the ESP32-S3 is in deep sleep, the panel supply and sound chip are off, and only the battery latch is held. The e-paper keeps the picture with no power.
+- The sound chip is off from start-up and is powered only for the length of a video with sound.
+- Wi-Fi and Bluetooth are never started, so the radio uses no power.
+- **TURN OFF** releases the battery latch, so on battery the board is fully off (see above).
 - The board wakes on BOOT (GPIO0), PWR (GPIO18), touch INT (GPIO21, only with TOUCH WAKE on), and the slideshow timer.
 - The photo that was on screen is remembered in RTC memory across deep sleep.
 
@@ -122,7 +141,9 @@ This runs the host tests: the photo pipeline is checked against Pillow, and the 
 | Path | Purpose |
 | --- | --- |
 | `main/app.c` | Wake handling, photo frame loop, Home and Settings menus |
-| `main/board.c` | Battery latch, rails, I2C, touch supply, deep sleep and wake sources |
+| `main/board.c` | Battery latch and power-off, rails, I2C, touch supply, sound chip power, deep sleep and wake sources |
+| `main/clock.c`, `main/battery.c` | PCF85063 clock chip, and battery voltage and charge |
+| `main/storage.c`, `main/settings.c` | SD card, the photo frame's excluded list, settings in flash |
 | `main/image.c` | JPEG decode, EXIF orientation, scaling, tone and dithering (no ESP-IDF dependencies, so it is host-tested) |
 | `main/photo.c` | Puts a photo from the card on the panel |
 | `main/video_player.c`, `main/video_format.c` | `.ibv` streaming with sound, from InkBoy |
@@ -130,4 +151,5 @@ This runs the host tests: the photo pipeline is checked against Pillow, and the 
 | `main/screen.c`, `main/ui.c`, `main/draw.c` | Panel presenter, menus, 5×7 font |
 | `components/esp32-ws154` | Display driver, audio and power (submodule) |
 | `components/tjpgd` | TJpgDec R0.03, with grayscale output clipped to 0..255 (it wrapped around at hard edges) |
-| `tools/` | Video converter, photo prep, host tests |
+| `tools/` | Video converter, photo prep, host tests, and the InkFrame Studio converter |
+| `.github/workflows` | Builds the firmware, and builds Studio and publishes a release when a `studio-v*` tag is pushed |
