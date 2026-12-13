@@ -30,3 +30,7 @@ CONFIG_SSD1681_EXPERIMENTAL_INTERRUPT_FRAME_TX=y
 # Faster wake from deep sleep: skip the image validation and keep the boot log short.
 CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
 CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+# Wi-Fi for receiving photos with Quick Share (only while the RECEIVE screen is open). Its buffers and
+# lwIP's go to PSRAM where they can, so the internal RAM the panel and video need stays free.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y

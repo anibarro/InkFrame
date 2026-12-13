@@ -14,7 +14,7 @@
 #define UI_FOOT_Y 168
 
 typedef enum { UI_HEADER, UI_ITEM, UI_TOGGLE, UI_LINK } ui_kind_t;
-typedef enum { UI_ICON_NONE, UI_ICON_FRAME, UI_ICON_PHOTOS, UI_ICON_VIDEO, UI_ICON_SETTINGS, UI_ICON_POWER } ui_icon_t;
+typedef enum { UI_ICON_NONE, UI_ICON_FRAME, UI_ICON_PHOTOS, UI_ICON_VIDEO, UI_ICON_SETTINGS, UI_ICON_POWER, UI_ICON_RECEIVE } ui_icon_t;
 typedef enum { UI_FOOTER_BACK, UI_FOOTER_DANGER } ui_footer_t;
 
 typedef struct {

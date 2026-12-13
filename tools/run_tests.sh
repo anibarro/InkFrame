@@ -7,4 +7,5 @@ python3 test_png.py
 python3 test_video_format.py
 python3 test_video_convert.py
 python3 test_video_pipeline.py
+python3 test_quickshare.py
 python3 ../components/esp32-ws154/tools/check_safety.py --scan ../main
