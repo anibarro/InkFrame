@@ -103,6 +103,13 @@ static void draw_icon(uint8_t *f, int x, int y, ui_icon_t icon, bool fg)
         }
         fill_box(f, x + 9, y, 3, 10, fg);
         break;
+    case UI_ICON_RECEIVE: /* an arrow down into a tray */
+        fill_box(f, x + 9, y, 3, 8, fg);
+        for (int r = 0; r < 6; ++r) fill_box(f, x + 5 + r, y + 7 + r, 11 - 2 * r, 1, fg);
+        fill_box(f, x, y + 18, 20, 2, fg);
+        fill_box(f, x, y + 12, 2, 8, fg);
+        fill_box(f, x + 18, y + 12, 2, 8, fg);
+        break;
     default: break;
     }
 }

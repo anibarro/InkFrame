@@ -3,6 +3,7 @@
 #include "draw.h"
 #include "input.h"
 #include "photo.h"
+#include "receive_screen.h"
 #include "screen.h"
 #include "settings.h"
 #include "storage.h"
@@ -175,26 +176,32 @@ static void photo_frame(step_t step, bool sleep_at_once)
     }
 }
 
+/* PHOTOS: RECEIVE (photos from a phone with Quick Share), then every photo on the card. */
 static void choose_photo(void)
 {
-    file_list_t photos;
-    if (!load_photos(&photos, false) || !photos.count) {
+    char focus[STORAGE_NAME_BYTES] = "";
+    if (rtc.magic == RTC_MAGIC) snprintf(focus, sizeof(focus), "%s", rtc.current);
+    for (;;) {
+        file_list_t photos;
+        if (!load_photos(&photos, false)) photos.count = 0;
+        ui_entry_t *entries = calloc(photos.count + 1, sizeof(*entries));
+        if (!entries) { storage_free(&photos); return; }
+        entries[0] = (ui_entry_t)UI_GO("RECEIVE", UI_ICON_RECEIVE);
+        for (size_t i = 0; i < photos.count; ++i) entries[i + 1] = (ui_entry_t){.kind = UI_ITEM, .label = photos.names[i]};
+        const int found = focus[0] ? storage_find(&photos, focus) : -1;
+        unsigned selected = found < 0 ? 0 : (unsigned)found + 1;
+        const int choice = ui_list("PHOTOS", entries, (unsigned)photos.count + 1, &selected, UI_FOOTER_BACK, "BACK",
+                                   settings_get()->awake_seconds * 3000);
+        if (choice > 0) remember(photos.names[choice - 1]);
+        free(entries);
         storage_free(&photos);
-        if (!ui_notice("NO PHOTOS", "PUT JPG OR PNG IN /PHOTOS", "ON THE SD CARD", 10000)) fail_and_restart();
-        return;
+        if (choice == UI_FAILED) fail_and_restart();
+        if (choice > 0) { photo_frame(STEP_SHOW, false); return; }
+        if (choice < 0) return;
+        /* RECEIVE: afterwards the list opens on the last photo that came in. */
+        if (!receive_screen(focus, sizeof(focus))) fail_and_restart();
+        if (!focus[0] && rtc.magic == RTC_MAGIC) snprintf(focus, sizeof(focus), "%s", rtc.current);
     }
-    const char **items = calloc(photos.count, sizeof(*items));
-    if (!items) { storage_free(&photos); return; }
-    for (size_t i = 0; i < photos.count; ++i) items[i] = photos.names[i];
-    int found = rtc.magic == RTC_MAGIC ? storage_find(&photos, rtc.current) : -1;
-    unsigned selected = found < 0 ? 0 : (unsigned)found;
-    const int choice = ui_menu("PHOTOS", items, (unsigned)photos.count, &selected,
-                               settings_get()->awake_seconds * 3000);
-    if (choice >= 0) remember(photos.names[choice]);
-    free(items);
-    storage_free(&photos);
-    if (choice == UI_FAILED) fail_and_restart();
-    if (choice >= 0) photo_frame(STEP_SHOW, false);
 }
 
 /* ---- Settings ---- */

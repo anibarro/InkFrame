@@ -71,7 +71,7 @@ Every screen has the same layout: a title bar, a list of big rows (about four at
 The **Home** menu has these items:
 
 - **PHOTO FRAME**: opens the photo frame page (see below).
-- **PHOTOS**: pick one photo from a list to show it.
+- **PHOTOS**: pick one photo from a list to show it. The first row, **RECEIVE**, takes photos from a phone (see below).
 - **VIDEOS**: pick a video to play.
 - **SETTINGS**: see the table below.
 - **TURN OFF**: the dashed button at the bottom. On battery it cuts the power completely, so nothing is drawn and the board uses no current; hold PWR for about 2 seconds to turn it on again. On USB power the board cannot cut itself off, so it sleeps with no slideshow until you press a button. The clock may lose its time while the board is off.
@@ -79,6 +79,21 @@ The **Home** menu has these items:
 The title bar of the Home menu shows the battery charge and the time. On USB without a battery the charge shown is the charger's, not a battery's.
 
 If you leave the Home menu idle, the board turns back into a photo frame and goes to sleep.
+
+### Receiving photos from a phone
+
+**PHOTOS > RECEIVE** makes the board a Quick Share target for Android phones on the same Wi-Fi network. Put a `wifi.txt` at the root of the SD card first:
+
+```
+ssid=Your network
+password=Its password
+```
+
+(Two plain lines, the network name and then the password, work too.) The ESP32-S3 only does 2.4 GHz Wi-Fi.
+
+While the RECEIVE screen is open, Wi-Fi is on and the board shows up as **InkFrame** in the phone's **Share > Quick Share** sheet. Pick it, check that the 4-digit PIN on the board matches the phone's, and the photos are saved into `/photos` (a name that is already taken gets ` (2)` added). JPEG and PNG files are kept; other files in the same share are skipped, and a share with none is refused. Leaving the screen (BACK, any button, a long touch, or five idle minutes) turns Wi-Fi off again; the photos list then opens on the last photo received.
+
+This is Google's Quick Share protocol over Wi-Fi only, written for the board from [NearDrop's protocol notes](https://github.com/grishka/NearDrop/blob/master/PROTOCOL.md); nothing goes through Google's servers. It accepts any phone on the network while the screen is open, without asking.
 
 The **photo frame page** has **SHOW PHOTOS** (starts the frame), **SLIDES** (how often the sleeping frame wakes up by itself to show the next photo: OFF, 1, 5, 15, 30 min, 1, 3, 12, 24 h), **PHOTOS** (how many photos are in the frame, for example 12/20) and **STATUS BAR**. With STATUS BAR on, a thin bar with the battery charge and the time is drawn along the top of each photo. Tapping PHOTOS opens a list where each photo has a switch, plus **ALL IN** and **ALL OUT**. Photos you take out are not shown by the frame, its slideshow or the next/previous taps; the PHOTOS list on the Home menu still shows all of them. The photos taken out are saved by name in `inkframe.txt` at the root of the SD card, so the choice stays with the card. New photos are in the frame by default.
 
@@ -138,6 +153,8 @@ tools/run_tests.sh
 
 This runs the host tests: the photo pipeline is checked against Pillow, and the `.ibv` reader and the real video player code run with address and thread sanitizers. It also runs the driver's panel safety check. You need `cc`, Python 3 with numpy and Pillow, and ffmpeg.
 
+`tools/test_quickshare.py` runs the Quick Share receiver against a simulated phone (handshake, PIN, encryption, files, rejection, a forged message, a cancelled transfer) and checks its mDNS packets. It needs Python's `cryptography` and `dnspython`, and mbedTLS 4 built for the PC: set `MBEDTLS_DIR` to its source and `MBEDTLS_BUILD` to its CMake build folder, otherwise it is skipped.
+
 | Path | Purpose |
 | --- | --- |
 | `main/app.c` | Wake handling, photo frame loop, Home and Settings menus |
@@ -149,6 +166,8 @@ This runs the host tests: the photo pipeline is checked against Pillow, and the 
 | `main/video_player.c`, `main/video_format.c` | `.ibv` streaming with sound, from InkBoy |
 | `main/input.c`, `main/touch.c` | Buttons (click, hold, both) and FT6336 touch (tap, hold, swipe) |
 | `main/screen.c`, `main/ui.c`, `main/draw.c` | Panel presenter, menus, 5×7 font |
+| `main/receive.c`, `main/receive_screen.c` | PHOTOS > RECEIVE: Wi-Fi from `wifi.txt`, mDNS, one Quick Share connection at a time, saving to `/photos` |
+| `main/qs_proto.c`, `main/qs_mdns.c`, `main/pb.c` | Quick Share receiver protocol (UKEY2, secure messages, payloads), its mDNS records, and a tiny protobuf reader/writer (no ESP-IDF dependencies, so host-tested) |
 | `components/esp32-ws154` | Display driver, audio and power (submodule) |
 | `components/tjpgd` | TJpgDec R0.03, with grayscale output clipped to 0..255 (it wrapped around at hard edges) |
 | `tools/` | Video converter, photo prep, host tests, and the InkFrame Studio converter |
