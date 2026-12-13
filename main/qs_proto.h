@@ -60,13 +60,34 @@ typedef struct {
     void (*file_end)(void *ctx, qs_file_t *file, bool complete);
     /* Something the screen shows changed: the state, the peer name, the PIN or the bytes received. */
     void (*changed)(void *ctx, const qs_session_t *session);
+    /* Bandwidth upgrade (see qs_session_offer_hotspot): the old link has had its last message, send must
+     * use the new connection from now on. Optional. */
+    void (*switch_channel)(void *ctx);
 } qs_callbacks_t;
+
+/* A Wi-Fi network of our own that the phone can join to move the transfer off Bluetooth. */
+typedef struct {
+    char ssid[33];
+    char password[65];
+    char gateway[16];  /* our address on it, where the phone connects */
+    int port;          /* TCP */
+    int frequency;     /* MHz, or -1 */
+} qs_hotspot_t;
+
+typedef enum {
+    QS_UPGRADE_NONE,
+    QS_UPGRADE_OFFERED,     /* the phone has the hotspot's details */
+    QS_UPGRADE_INTRODUCED,  /* it connected there and said who it is: winding down the old link */
+    QS_UPGRADE_DONE,        /* the session runs on the new connection */
+} qs_upgrade_t;
 
 struct qs_session {
     /* Shown to the person. */
     qs_state_t state;
     char peer[64];            /* the phone's name */
     char pin[5];              /* four digits, also shown on the phone */
+    char peer_id[5];          /* the phone's endpoint id this time */
+    qs_upgrade_t upgrade;
     qs_file_t files[QS_MAX_FILES];
     unsigned file_count;
     int64_t bytes_total, bytes_done; /* of the kept files */
@@ -84,6 +105,10 @@ struct qs_session {
     bool encrypted;
     qs_bytes_t bytes[2];      /* sharing frames being put together */
     uint32_t ticks_since_send;
+    qs_hotspot_t hotspot;
+    bool offer_hotspot;
+    bool (*send_new)(void *ctx, const uint8_t *data, size_t len);
+    void *send_new_ctx;
 };
 
 /* Once, before any session (it starts the PSA crypto). */
@@ -94,6 +119,18 @@ void qs_session_init(qs_session_t *s, const qs_callbacks_t *cb);
 bool qs_session_frame(qs_session_t *s, const uint8_t *frame, size_t len);
 /* About once a second: sends the keep-alives. False if sending failed. */
 bool qs_session_tick(qs_session_t *s);
+/* Before the handshake: once the session is encrypted, offer the phone this hotspot to carry on over
+ * (Nearby's bandwidth upgrade, WIFI_HOTSPOT medium). Then the phone joins it, opens a TCP connection to
+ * gateway:port and sends one plaintext frame there: hand it to qs_session_upgrade_intro. */
+void qs_session_offer_hotspot(qs_session_t *s, const qs_hotspot_t *hotspot);
+/* The first frame (without its length prefix) on a new connection while an upgrade is offered. True if it
+ * is this phone introducing itself: it is acknowledged through send_new and the old link is wound down
+ * (the session calls switch_channel when it is time to use send_new's connection: read nothing from it
+ * until then). False: not ours, close that connection; the session carries on unchanged. */
+bool qs_session_upgrade_intro(qs_session_t *s, const uint8_t *frame, size_t len,
+                              bool (*send_new)(void *ctx, const uint8_t *data, size_t len), void *new_ctx);
+/* The phone did not finish winding down the old link in time: switch anyway. */
+void qs_session_upgrade_finish(qs_session_t *s);
 /* Tells the phone we are going (best effort) and closes any file still open. */
 void qs_session_close(qs_session_t *s);
 /* Frees the keys and buffers; ends a file still open as incomplete. */

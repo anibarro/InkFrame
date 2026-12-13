@@ -108,6 +108,8 @@ class Phone:
         self.send_seq = 0
         self.recv_seq = 0
         self.keepalives_answered = 0
+        self.upgrade_events = []  # bandwidth upgrade messages the receiver sent: (event, fields)
+        self.pending = []  # other frames that arrived while waiting for one of those
 
     def send_frame(self, data):
         self.sock.sendall(struct.pack('>I', len(data)) + data)
@@ -125,9 +127,12 @@ class Phone:
             out += chunk
         return out
 
+    endpoint_id = 'AbCd'
+
     def handshake(self, name='Pixel of Edu'):
         info = bytes([1 << 1]) + os.urandom(16) + bytes([len(name.encode())]) + name.encode()
-        request = f_varint(1, 1) + f_bytes(2, f_varint(1, 1) + f_bytes(2, f_bytes(1, 'AbCd') + f_bytes(6, info)))
+        request = f_varint(1, 1) + f_bytes(2, f_varint(1, 1) + f_bytes(2, f_bytes(1, self.endpoint_id) + f_bytes(6, info)
+                                                                      + f_varint(5, 4) + f_varint(5, 3) + f_varint(5, 5)))
         self.send_frame(request)
 
         self.key = ec.generate_private_key(ec.SECP256R1())
@@ -190,6 +195,11 @@ class Phone:
 
     def recv_offline(self):
         """The next offline V1 frame that is not a keep-alive (those are answered)."""
+        if self.pending:
+            return self.pending.pop(0)
+        return self.recv_any(False)
+
+    def recv_any(self, upgrades):
         while True:
             m = parse(self.recv_frame())
             hb, sig = one(m, 1), one(m, 2)
@@ -212,7 +222,25 @@ class Phone:
                     self.send_offline(f_varint(1, 5) + f_bytes(6, f_varint(1, 1)))
                     self.keepalives_answered += 1
                 continue
+            if one(v1, 1) == 4:  # bandwidth upgrade
+                b = parse(one(v1, 5))
+                self.upgrade_events.append((one(b, 1), b))
+                if upgrades:
+                    return None
+                continue
             return v1
+
+    def recv_upgrade_event(self, event):
+        """Waits for the receiver's bandwidth upgrade message with this event."""
+        while not any(e == event for e, _ in self.upgrade_events):
+            v1 = self.recv_any(True)
+            if v1 is not None:
+                self.pending.append(v1)
+        i = next(i for i, (e, _) in enumerate(self.upgrade_events) if e == event)
+        return self.upgrade_events.pop(i)[1]
+
+    def send_upgrade_event(self, event):
+        self.send_offline(f_varint(1, 4) + f_bytes(5, f_varint(1, event)))
 
     def recv_sharing(self):
         """A sharing frame sent as a bytes payload (a full chunk, then an empty last one)."""
@@ -258,13 +286,106 @@ class Phone:
         return one(parse(one(f, 3)), 1)
 
 
+class BlePhone(Phone):
+    """The phone over the Bluetooth stand-in: weave packets with a 2-byte length on a TCP connection."""
+
+    def __init__(self, port, packet_size=0x1fd):
+        super().__init__(port)
+        self.counter = 0
+        self.sock.sendall(self.packet(bytes([0x80, 0, 1, 0, 1, packet_size >> 8, packet_size & 0xff])))
+        confirm = self.recv_packet()
+        assert confirm[:3] == bytes([0x81, 0, 1]), confirm.hex()
+        self.size = confirm[3] << 8 | confirm[4]
+        assert self.size == min(packet_size, 182), self.size  # the stand-in link's MTU is 185
+        self.counter = 1
+        self.send_message(bytes(3) + bytes([0x08, 0x01, 0x12, 0x03]) + bytes([0xfc, 0x9f, 0x5e]))  # socket introduction
+        self.in_counter = 1
+        self.tcp = None  # the connection after the upgrade
+
+    @staticmethod
+    def packet(data):
+        return struct.pack('>H', len(data)) + data
+
+    def recv_packet(self):
+        return self.recv_exact(struct.unpack('>H', self.recv_exact(2))[0])
+
+    def send_message(self, message):
+        room = self.size - 1
+        for i in range(0, len(message), room):
+            header = (self.counter & 7) << 4 | (0x08 if i == 0 else 0) | (0x04 if i + room >= len(message) else 0)
+            self.sock.sendall(self.packet(bytes([header]) + message[i:i + room]))
+            self.counter += 1
+
+    def send_frame(self, data):
+        if self.tcp:
+            return self.tcp.sendall(struct.pack('>I', len(data)) + data)
+        self.send_message(bytes([0xfc, 0x9f, 0x5e]) + struct.pack('>I', len(data)) + data)
+
+    def recv_frame(self):
+        if self.tcp:
+            head = recv_exact(self.tcp, 4)
+            return recv_exact(self.tcp, struct.unpack('>I', head)[0])
+        message = b''
+        while True:
+            p = self.recv_packet()
+            assert not p[0] & 0x80, 'unexpected control packet'
+            assert (p[0] >> 4) & 7 == self.in_counter & 7, f'packet counter {p[0] >> 4 & 7}, expected {self.in_counter & 7}'
+            self.in_counter += 1
+            assert bool(p[0] & 0x08) == (not message), 'first-packet flag'
+            assert len(p) <= self.size
+            message += p[1:]
+            if p[0] & 0x04:
+                break
+        assert message[:3] == bytes([0xfc, 0x9f, 0x5e])
+        (n,) = struct.unpack('>I', message[3:7])
+        assert n == len(message) - 7
+        return message[7:]
+
+    def upgrade(self, endpoint_id=None):
+        """Joins the offered hotspot and moves over, as Nearby does."""
+        offer = self.recv_upgrade_event(1)
+        path = parse(one(offer, 2))
+        assert one(path, 1) == 3, 'expected WIFI_HOTSPOT'
+        assert one(path, 9) == 1, 'expected support for the introduction ack'
+        cred = parse(one(path, 2))
+        assert one(cred, 1) == b'DIRECT-zz-InkFrame' and one(cred, 2) == b'secret-pass' and one(cred, 5) == 2437
+        tcp = socket.create_connection((one(cred, 4).decode(), one(cred, 3)), timeout=10)
+        intro = f_varint(1, 1) + f_bytes(2, f_varint(1, 4) + f_bytes(5, f_varint(1, 4) + f_bytes(3, f_bytes(1, endpoint_id or self.endpoint_id))))
+        tcp.sendall(struct.pack('>I', len(intro)) + intro)
+        if endpoint_id and endpoint_id != self.endpoint_id:
+            assert tcp.recv(1) == b'', 'a stranger was let in'
+            tcp.close()
+            self.upgrade_events.insert(0, (1, offer))
+            return False
+        ack = parse(parse(recv_exact(tcp, struct.unpack('>I', recv_exact(tcp, 4))[0]))[2][0])
+        assert one(ack, 1) == 4 and one(parse(one(ack, 5)), 1) == 6, 'expected CLIENT_INTRODUCTION_ACK'
+        self.send_upgrade_event(2)          # our last write on Bluetooth
+        self.recv_upgrade_event(2)          # theirs
+        self.send_upgrade_event(3)          # safe to close
+        self.recv_upgrade_event(3)
+        bye = parse(parse(self.recv_frame())[2][0])  # in the clear
+        assert one(bye, 1) == 6, f'expected a plaintext disconnection, got {one(bye, 1)}'
+        self.tcp = tcp
+        return True
+
+
+def recv_exact(sock, n):
+    out = b''
+    while len(out) < n:
+        chunk = sock.recv(n - len(out))
+        if not chunk:
+            raise EOFError('closed')
+        out += chunk
+    return out
+
+
 def build_unit(work):
     src, bld = os.environ['MBEDTLS_DIR'], os.environ['MBEDTLS_BUILD']
     exe = work / 'qs_unit'
     subprocess.run(['cc', '-std=c11', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-g',
                     f'-I{ROOT / "main"}', f'-I{src}/tf-psa-crypto/include', f'-I{src}/tf-psa-crypto/drivers/builtin/include',
                     f'-I{src}/include', f'-I{bld}/tf-psa-crypto/include', str(ROOT / 'tools/qs_unit.c'),
-                    str(ROOT / 'main/qs_proto.c'), str(ROOT / 'main/qs_mdns.c'), str(ROOT / 'main/pb.c'),
+                    str(ROOT / 'main/qs_proto.c'), str(ROOT / 'main/qs_mdns.c'), str(ROOT / 'main/qs_weave.c'), str(ROOT / 'main/pb.c'),
                     str(Path(bld) / 'library/libtfpsacrypto.a'), '-o', str(exe)], check=True)
     return exe
 
@@ -311,7 +432,17 @@ def test_unit_and_mdns(work):
     assert set(answers[2]) == {(full, 'SRV'), (full, 'TXT'), ('inkframe-abcd.local.', 'A')}, answers[2]
     assert set(answers[3]) == {('inkframe-abcd.local.', 'A')}, answers[3]
     assert values['answer'][4] == '', 'answered a question about another service'
-    print('unit + mdns: ok')
+    # The Bluetooth advertisement, laid out as rquickshare's BLE receiver documents a Pixel's.
+    ad = bytes.fromhex(values['advert'][0])
+    assert ad[0] == 0x48 and ad[1:4] == bytes([0xfc, 0x9f, 0x5e])
+    (n,) = struct.unpack('>I', ad[4:8])
+    conn = ad[8:8 + n]
+    assert conn[0] == 0x23 and conn[1:4] == bytes([0xfc, 0x9f, 0x5e]) and conn[4:8] == b'AbCd'
+    einfo = conn[9:9 + conn[8]]
+    assert einfo[0] == (1 << 5 | 3 << 1) and einfo[1:17] == bytes(range(1, 17)) and einfo[17] == 8 and einfo[18:] == b'InkFrame'
+    assert conn[9 + conn[8]:] == bytes(8)
+    assert ad[8 + n:10 + n] == bytes([0xab, 0xcd]) and len(ad) == 10 + n + 67
+    print('unit + mdns + advertisement: ok')
 
 
 def build(work):
@@ -324,16 +455,16 @@ def build(work):
     cmd = ['cc', '-std=c11', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-g', '-O1',
            f'-I{ROOT / "main"}', f'-I{src}/tf-psa-crypto/include', f'-I{src}/tf-psa-crypto/drivers/builtin/include',
            f'-I{src}/include', f'-I{bld}/tf-psa-crypto/include', str(ROOT / 'tools/qs_host.c'), str(ROOT / 'main/qs_proto.c'),
-           str(ROOT / 'main/pb.c'), *map(str, libs), '-o', str(exe)]
+           str(ROOT / 'main/qs_weave.c'), str(ROOT / 'main/pb.c'), *map(str, libs), '-o', str(exe)]
     subprocess.run(cmd, check=True)
     return exe
 
 
-def start(exe, work, name):
+def start(exe, work, name, *mode):
     folder = work / name
     folder.mkdir()
     port_file = work / f'{name}.port'
-    proc = subprocess.Popen([str(exe), str(folder), str(port_file)], stdout=subprocess.PIPE, text=True,
+    proc = subprocess.Popen([str(exe), str(folder), str(port_file), *mode], stdout=subprocess.PIPE, text=True,
                             env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=1'})
     for _ in range(100):
         if port_file.exists() and port_file.read_text().strip():
@@ -432,6 +563,75 @@ def test_cancel_midway(exe, work):
     print('cancel: ok')
 
 
+def send_files(phone, files, chunk=512 * 1024):
+    for name, mime, pid, data in files:
+        for offset in range(0, len(data), chunk):
+            phone.send_payload(pid, 2, len(data), offset, data[offset:offset + chunk], False)
+        phone.send_payload(pid, 2, len(data), len(data), b'', True)
+
+
+def expect_goodbye(phone):
+    v1 = phone.recv_offline()
+    assert one(v1, 1) == 6, f'expected a disconnection, got {one(v1, 1)}'
+
+
+def test_ble_upgrade(exe, work):
+    """Bluetooth handshake, then the move to the hotspot halfway through pairing, then the photo over Wi-Fi."""
+    proc, folder, port = start(exe, work, 'ble-upgrade', 'ble')
+    phone = BlePhone(port)
+    phone.handshake()
+    f = phone.recv_sharing()  # paired key encryption, then the hotspot offer
+    assert one(f, 1) == 3
+    phone.send_sharing(f_varint(1, 3) + f_bytes(4, f_bytes(1, os.urandom(72)) + f_bytes(2, os.urandom(6))))
+    assert not phone.upgrade('ZZZZ'), 'a phone with another endpoint id took over'
+    assert phone.upgrade()
+    f = phone.recv_sharing()  # paired key result, now over the hotspot
+    assert one(f, 1) == 4
+    phone.send_sharing(f_varint(1, 4) + f_bytes(5, f_varint(1, 3)))
+    photo = os.urandom(1_200_000)
+    files = [('IMG_1.jpg', 'image/jpeg', 11, photo)]
+    assert phone.introduce(files) == 1
+    send_files(phone, files)
+    expect_goodbye(phone)
+    out = finish(proc)
+    assert f'pin={phone.pin}' in out, out
+    assert 'INTRO refused' in out and 'INTRO accepted' in out and 'SWITCHED' in out, out
+    assert (folder / 'IMG_1.jpg').read_bytes() == photo
+    assert 'FINAL 8 error=- bytes=1200000/1200000 upgrade=3' in out, out
+    print(f'ble + hotspot: ok (PIN {phone.pin})')
+
+
+def test_ble_only(exe, work):
+    """The phone never joins the hotspot: everything over Bluetooth, small packets."""
+    proc, folder, port = start(exe, work, 'ble-only', 'ble')
+    phone = BlePhone(port, packet_size=100)
+    phone.handshake()
+    phone.pair()
+    phone.recv_upgrade_event(1)
+    phone.send_offline(f_varint(1, 4) + f_bytes(5, f_varint(1, 5)))  # UPGRADE_FAILURE: stay on Bluetooth
+    photo = os.urandom(150_000)
+    files = [('small.png', 'image/png', 9, photo)]
+    assert phone.introduce(files) == 1
+    send_files(phone, files, chunk=32 * 1024)
+    expect_goodbye(phone)
+    out = finish(proc)
+    assert (folder / 'small.png').read_bytes() == photo
+    assert 'FINAL 8 error=- bytes=150000/150000 upgrade=0' in out, out
+    print('ble only: ok')
+
+
+def test_ble_disconnect(exe, work):
+    """The phone closes the Bluetooth socket part way: the receiver stops cleanly."""
+    proc, folder, port = start(exe, work, 'ble-bye', 'ble')
+    phone = BlePhone(port)
+    phone.handshake()
+    phone.recv_sharing()
+    phone.send_message(bytes(3) + bytes([0x08, 0x02]))
+    out = finish(proc)
+    assert 'SOCKET CLOSED' in out and 'FINAL 10' in out, out
+    print('ble socket closed: ok')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='qs-test-') as d:
         work = Path(d)
@@ -441,6 +641,9 @@ def main():
         test_reject(exe, work)
         test_tamper(exe, work)
         test_cancel_midway(exe, work)
+        test_ble_upgrade(exe, work)
+        test_ble_only(exe, work)
+        test_ble_disconnect(exe, work)
 
 
 if __name__ == '__main__':

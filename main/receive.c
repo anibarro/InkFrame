@@ -1,6 +1,8 @@
 #include "receive.h"
+#include "qs_ble.h"
 #include "qs_mdns.h"
 #include "qs_proto.h"
+#include "qs_weave.h"
 #include "storage.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
@@ -29,6 +31,8 @@ static const char *TAG = "receive";
 #define TEMP_FILE STORAGE_PHOTOS "/.receiving"
 #define SPACE_MARGIN (1024 * 1024) /* leave a little room on the card */
 #define SILENT_PHONE_US (30 * 1000000LL) /* a phone that says nothing for this long is gone (it keeps alive every 10 s) */
+#define WIND_DOWN_US (5 * 1000000LL)     /* the phone has this long to let go of Bluetooth after joining the hotspot */
+#define HOTSPOT_CHANNEL 6                /* when the home Wi-Fi does not decide it */
 
 static SemaphoreHandle_t lock;
 static receive_status_t status;
@@ -39,6 +43,7 @@ static EventGroupHandle_t wifi_events;
 #define GOT_IP BIT0
 #define DISCONNECTED BIT1
 static volatile uint8_t disconnect_reason;
+static int listener = -1; /* TCP, on every network we are on */
 
 /* ---- Status ---- */
 
@@ -54,6 +59,19 @@ static void set_phase_fn(receive_status_t *s, const void *arg) { s->phase = *(co
 static void set_phase(receive_phase_t phase) { update(set_phase_fn, &phase); }
 static void set_error_fn(receive_status_t *s, const void *arg) { snprintf(s->error, sizeof(s->error), "%s", (const char *)arg); }
 static void set_error(const char *text) { update(set_error_fn, text); }
+static void set_link_fn(receive_status_t *s, const void *arg) { s->link = arg; }
+static void set_link(const char *link) { update(set_link_fn, link); }
+static void set_bluetooth_fn(receive_status_t *s, const void *arg) { s->bluetooth = *(const bool *)arg; }
+static void set_wifi_fn(receive_status_t *s, const void *arg)
+{
+    s->wifi = *(const receive_wifi_t *)arg;
+    if (s->wifi == RECEIVE_WIFI_JOINED || s->wifi == RECEIVE_WIFI_JOINING) s->wifi_error[0] = 0;
+}
+static void set_wifi(receive_wifi_t wifi) { update(set_wifi_fn, &wifi); }
+static void set_wifi_error_fn(receive_status_t *s, const void *arg)
+{
+    snprintf(s->wifi_error, sizeof(s->wifi_error), "%s", (const char *)arg);
+}
 
 void receive_status(receive_status_t *out)
 {
@@ -63,7 +81,7 @@ void receive_status(receive_status_t *out)
     xSemaphoreGive(lock);
 }
 
-/* ---- Wi-Fi ---- */
+/* ---- Wi-Fi: the home network (station) and our own hotspot (access point) ---- */
 
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -73,6 +91,8 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
         xEventGroupSetBits(wifi_events, DISCONNECTED);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(wifi_events, GOT_IP);
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
+        ESP_LOGI(TAG, "a phone joined the hotspot");
     }
 }
 
@@ -83,7 +103,7 @@ static const char *reason_text(uint8_t reason)
     case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
     case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
     case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
-        return "NETWORK NOT FOUND (2.4 GHZ?)";
+        return "NOT FOUND (2.4 GHZ?)";
     case WIFI_REASON_AUTH_FAIL:
     case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
     case WIFI_REASON_HANDSHAKE_TIMEOUT:
@@ -94,22 +114,55 @@ static const char *reason_text(uint8_t reason)
     }
 }
 
-static esp_netif_t *sta;
-static bool wifi_started;
+static esp_netif_t *sta, *ap;
+static bool wifi_inited, wifi_running, sta_on, ap_on;
 
-static bool wifi_join(const char *ssid, const char *password, uint8_t ip[4])
+/* The network stack and its interfaces, once per boot: needed before any socket, Wi-Fi or not. */
+static bool net_init(void)
 {
     static bool once;
     if (!once) {
         esp_err_t e = esp_netif_init();
         if (!e) { e = esp_event_loop_create_default(); if (e == ESP_ERR_INVALID_STATE) e = ESP_OK; }
-        if (e || !(sta = esp_netif_create_default_wifi_sta())) { ESP_LOGE(TAG, "netif: %s", esp_err_to_name(e)); return false; }
+        if (e || !(sta = esp_netif_create_default_wifi_sta()) || !(ap = esp_netif_create_default_wifi_ap())) {
+            ESP_LOGE(TAG, "netif: %s", esp_err_to_name(e));
+            return false;
+        }
         esp_netif_set_hostname(sta, "inkframe");
         once = true;
     }
-    wifi_events = xEventGroupCreate();
-    if (!wifi_events) return false;
+    return true;
+}
+
+static bool wifi_init(void)
+{
+    if (!net_init()) return false;
+    if (wifi_inited) return true;
+    if (!wifi_events && !(wifi_events = xEventGroupCreate())) return false;
     const wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t e = esp_wifi_init(&init);
+    if (e) { ESP_LOGE(TAG, "wifi init: %s", esp_err_to_name(e)); return false; }
+    wifi_inited = true;
+    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_wifi, NULL);
+    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, on_wifi, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, NULL);
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    return true;
+}
+
+/* Station, access point or both, as wanted now. */
+static bool wifi_apply_mode(void)
+{
+    const wifi_mode_t mode = sta_on && ap_on ? WIFI_MODE_APSTA : sta_on ? WIFI_MODE_STA : ap_on ? WIFI_MODE_AP : WIFI_MODE_NULL;
+    esp_err_t e = esp_wifi_set_mode(mode);
+    if (!e && !wifi_running) { e = esp_wifi_start(); wifi_running = !e; }
+    if (e) ESP_LOGE(TAG, "wifi mode %d: %s", mode, esp_err_to_name(e));
+    return !e;
+}
+
+static bool sta_start(const char *ssid, const char *password)
+{
+    if (!wifi_init()) return false;
     wifi_config_t config = {0};
     memcpy(config.sta.ssid, ssid, strnlen(ssid, sizeof(config.sta.ssid)));
     memcpy(config.sta.password, password, strnlen(password, sizeof(config.sta.password)));
@@ -117,50 +170,65 @@ static bool wifi_join(const char *ssid, const char *password, uint8_t ip[4])
     config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
     config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-    esp_err_t e = esp_wifi_init(&init);
-    if (e) { ESP_LOGE(TAG, "wifi init: %s", esp_err_to_name(e)); return false; }
-    wifi_started = true;
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_wifi, NULL);
-    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, NULL);
-    if ((e = esp_wifi_set_storage(WIFI_STORAGE_RAM)) || (e = esp_wifi_set_mode(WIFI_MODE_STA)) ||
-        (e = esp_wifi_set_config(WIFI_IF_STA, &config)) || (e = esp_wifi_start())) {
-        ESP_LOGE(TAG, "wifi start: %s", esp_err_to_name(e));
-        return false;
-    }
-    esp_wifi_set_ps(WIFI_PS_NONE); /* answers the phone at once, and faster transfers */
-    const int64_t deadline = esp_timer_get_time() + JOIN_TIMEOUT_US;
-    for (int attempt = 0; attempt < JOIN_RETRIES && !stopping && esp_timer_get_time() < deadline; ++attempt) {
-        xEventGroupClearBits(wifi_events, GOT_IP | DISCONNECTED);
-        esp_wifi_connect();
-        EventBits_t bits = 0;
-        while (!stopping && !(bits & (GOT_IP | DISCONNECTED)) && esp_timer_get_time() < deadline)
-            bits = xEventGroupWaitBits(wifi_events, GOT_IP | DISCONNECTED, pdFALSE, pdFALSE, pdMS_TO_TICKS(250));
-        if (bits & GOT_IP) {
-            esp_netif_ip_info_t info;
-            if (esp_netif_get_ip_info(sta, &info)) return false;
-            memcpy(ip, &info.ip.addr, 4);
-            return true;
-        }
-        if (bits & DISCONNECTED) {
-            ESP_LOGW(TAG, "join failed, reason %u", disconnect_reason);
-            set_error(reason_text(disconnect_reason));
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-    }
-    if (!status.error[0]) set_error("COULD NOT CONNECT");
-    return false;
+    sta_on = true;
+    esp_err_t e;
+    if (!wifi_apply_mode() || (e = esp_wifi_set_config(WIFI_IF_STA, &config))) { sta_on = false; return false; }
+    return true;
 }
 
-static void wifi_leave(void)
+/* Our own network for one phone: a fresh name and password each time, on the home network's channel if we
+ * are on one (the radio can only be on one channel). */
+static bool hotspot_start(qs_hotspot_t *h)
 {
-    if (!wifi_started) return;
+    if (!wifi_init()) return false;
+    static const char alnum[] = "abcdefghijkmnpqrstuvwxyz23456789";
+    char tag[3] = {alnum[esp_random() % 32], alnum[esp_random() % 32], 0};
+    *h = (qs_hotspot_t){.frequency = -1};
+    snprintf(h->ssid, sizeof(h->ssid), "DIRECT-%s-InkFrame", tag);
+    for (int i = 0; i < 12; ++i) h->password[i] = alnum[esp_random() % 32];
+    h->password[12] = 0;
+    wifi_config_t config = {0};
+    memcpy(config.ap.ssid, h->ssid, strlen(h->ssid));
+    config.ap.ssid_len = (uint8_t)strlen(h->ssid);
+    memcpy(config.ap.password, h->password, strlen(h->password));
+    config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    config.ap.max_connection = 2;
+    config.ap.channel = HOTSPOT_CHANNEL;
+    wifi_ap_record_t home;
+    if (sta_on && esp_wifi_sta_get_ap_info(&home) == ESP_OK) config.ap.channel = home.primary;
+    ap_on = true;
+    esp_err_t e = ESP_OK;
+    if (!wifi_apply_mode() || (e = esp_wifi_set_config(WIFI_IF_AP, &config))) {
+        ESP_LOGE(TAG, "hotspot: %s", esp_err_to_name(e));
+        ap_on = false;
+        wifi_apply_mode();
+        return false;
+    }
+    if (config.ap.channel <= 13) h->frequency = 2407 + 5 * config.ap.channel;
+    esp_netif_ip_info_t info;
+    if (esp_netif_get_ip_info(ap, &info)) return false;
+    snprintf(h->gateway, sizeof(h->gateway), IPSTR, IP2STR(&info.ip));
+    ESP_LOGI(TAG, "hotspot %s on channel %u at %s", h->ssid, config.ap.channel, h->gateway);
+    return true;
+}
+
+static void hotspot_stop(void)
+{
+    if (!ap_on) return;
+    ap_on = false;
+    wifi_apply_mode();
+}
+
+static void wifi_off(void)
+{
+    if (!wifi_inited) return;
     esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_wifi);
+    esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, on_wifi);
     esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi);
-    esp_wifi_disconnect();
+    if (sta_on) esp_wifi_disconnect();
     esp_wifi_stop();
     esp_wifi_deinit();
-    wifi_started = false;
-    if (wifi_events) { vEventGroupDelete(wifi_events); wifi_events = NULL; }
+    wifi_inited = wifi_running = sta_on = ap_on = false;
 }
 
 /* ---- Files on the card ---- */
@@ -191,8 +259,11 @@ static qs_answer_t offer(void *ctx, qs_session_t *session)
     }
     if (!any) return QS_UNSUPPORTED;
     uint64_t total = 0, free_bytes = 0;
-    if (esp_vfs_fat_info(STORAGE_ROOT, &total, &free_bytes) == ESP_OK && (uint64_t)wanted + SPACE_MARGIN > free_bytes)
+    if (esp_vfs_fat_info(STORAGE_ROOT, &total, &free_bytes) != ESP_OK) {
+        session->error = "NO SD CARD (FAT32)";
         return QS_NOT_ENOUGH_SPACE;
+    }
+    if ((uint64_t)wanted + SPACE_MARGIN > free_bytes) return QS_NOT_ENOUGH_SPACE;
     mkdir(STORAGE_PHOTOS, 0777);
     return QS_ACCEPT;
 }
@@ -280,23 +351,29 @@ static void changed(void *ctx, const qs_session_t *session)
     update(session_fn, session);
 }
 
-/* ---- Sockets ---- */
+/* ---- The phone (one at a time) ---- */
 
-typedef struct {
-    int fd;
+typedef enum { LINK_NONE, LINK_TCP, LINK_BLE } link_t;
+
+static struct {
+    link_t link;
+    int fd;                /* TCP: the phone on the home Wi-Fi, or on our hotspot after an upgrade */
     uint8_t head[4];
     size_t head_got;
     uint8_t *frame;
     size_t frame_len, frame_got;
-    int64_t last_heard;  /* esp_timer time of the last bytes from the phone */
+    qs_weave_t weave;      /* the Bluetooth socket */
+    bool hotspot;          /* our hotspot is up for this phone */
+    int64_t introduced_at; /* it joined the hotspot: Bluetooth is being wound down */
+    int64_t ble_drop_at;   /* after the switch: when to let go of Bluetooth */
+    int64_t last_heard;    /* esp_timer time of the last bytes from the phone */
     qs_session_t *session;
-} client_t;
+} client = {.fd = -1};
 
-static bool send_all(void *ctx, const uint8_t *data, size_t len)
+static bool send_fd(int fd, const uint8_t *data, size_t len)
 {
-    const client_t *c = ctx;
     while (len) {
-        const ssize_t n = send(c->fd, data, len, 0);
+        const ssize_t n = send(fd, data, len, 0);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         data += n;
@@ -305,58 +382,201 @@ static bool send_all(void *ctx, const uint8_t *data, size_t len)
     return true;
 }
 
-static void client_close(client_t *c)
+static bool send_tcp(void *ctx, const uint8_t *data, size_t len) { return send_fd(*(const int *)ctx, data, len); }
+
+static bool notify(void *ctx, const uint8_t *packet, size_t len)
 {
-    if (c->fd < 0) return;
-    qs_session_close(c->session);
-    /* Let the goodbye reach the phone before closing: stop sending, read what is left for a moment. */
-    shutdown(c->fd, SHUT_WR);
-    const int64_t until = esp_timer_get_time() + 1000000;
-    uint8_t scrap[256];
-    struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
-    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    while (esp_timer_get_time() < until && recv(c->fd, scrap, sizeof(scrap), 0) > 0) {}
-    close(c->fd);
-    c->fd = -1;
-    const qs_state_t end = c->session->state;
-    if (end == QS_FAILED || end == QS_REJECTED) set_error(c->session->error ? c->session->error : "TRANSFER FAILED");
+    (void)ctx;
+    return qs_ble_notify(packet, len);
+}
+
+static bool weave_frame(void *ctx, const uint8_t *frame, size_t len)
+{
+    (void)ctx;
+    return qs_session_frame(client.session, frame, len);
+}
+
+/* The session now runs over the hotspot connection in client.fd. */
+static void switched(void *ctx)
+{
+    (void)ctx;
+    client.link = LINK_TCP;
+    client.head_got = 0;
+    client.introduced_at = 0;
+    client.ble_drop_at = esp_timer_get_time() + 500000; /* time for the goodbye to go out */
+    set_link("HOTSPOT");
+    ESP_LOGI(TAG, "moved to the hotspot");
+}
+
+static const qs_callbacks_t callbacks = {.offer = offer, .file_begin = file_begin, .file_data = file_data,
+                                         .file_end = file_end, .changed = changed, .switch_channel = switched};
+
+static void client_close(void)
+{
+    if (client.link == LINK_NONE) return;
+    qs_session_close(client.session);
+    if (client.fd >= 0) {
+        /* Let the goodbye reach the phone before closing: stop sending, read what is left for a moment. */
+        shutdown(client.fd, SHUT_WR);
+        const int64_t until = esp_timer_get_time() + 1000000;
+        uint8_t scrap[256];
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
+        setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        while (esp_timer_get_time() < until && recv(client.fd, scrap, sizeof(scrap), 0) > 0) {}
+        close(client.fd);
+        client.fd = -1;
+    }
+    if (client.link == LINK_BLE || client.ble_drop_at) {
+        vTaskDelay(pdMS_TO_TICKS(300));
+        qs_ble_disconnect();
+    }
+    qs_weave_free(&client.weave);
+    if (client.hotspot) hotspot_stop();
+    const qs_state_t end = client.session->state;
+    /* A connection that never said it was a phone (say, one left over on the hotspot) is not worth a message
+     * over whatever the panel shows. */
+    const bool unknown = end == QS_FAILED && !client.session->peer[0];
+    if (unknown) ESP_LOGW(TAG, "a connection that was not a phone: %s", client.session->error ? client.session->error : "-");
+    else if (end == QS_FAILED || end == QS_REJECTED) set_error(client.session->error ? client.session->error : "TRANSFER FAILED");
     else if (end == QS_FINISHED) set_error("");
-    qs_session_free(c->session);
-    free(c->frame);
-    c->frame = NULL;
+    qs_session_free(client.session);
+    free(client.frame);
+    client.frame = NULL;
+    client.link = LINK_NONE;
+    client.hotspot = false;
+    client.introduced_at = client.ble_drop_at = 0;
+    set_link(NULL);
     set_phase(RECEIVE_READY);
 }
 
-/* Reads what the socket has; false once the connection should close. */
-static bool client_read(client_t *c)
+static void client_begin(link_t link)
+{
+    client.link = link;
+    client.head_got = 0;
+    client.last_heard = esp_timer_get_time();
+    qs_session_init(client.session, &callbacks);
+    set_link(link == LINK_BLE ? "BLUETOOTH" : "WI-FI");
+    set_phase(RECEIVE_CONNECTED);
+    update(session_fn, client.session);
+}
+
+/* Reads what the TCP connection has; false once the connection should close. */
+static bool client_read(void)
 {
     for (;;) {
         ssize_t n;
-        if (c->head_got < 4) {
-            n = recv(c->fd, c->head + c->head_got, 4 - c->head_got, MSG_DONTWAIT);
+        if (client.head_got < 4) {
+            n = recv(client.fd, client.head + client.head_got, 4 - client.head_got, MSG_DONTWAIT);
             if (n > 0) {
-                c->head_got += (size_t)n;
-                if (c->head_got < 4) continue;
-                c->frame_len = (size_t)c->head[0] << 24 | (size_t)c->head[1] << 16 | (size_t)c->head[2] << 8 | c->head[3];
-                if (c->frame_len > QS_MAX_FRAME) return false;
-                c->frame = malloc(c->frame_len ? c->frame_len : 1);
-                c->frame_got = 0;
-                if (!c->frame) return false;
+                client.head_got += (size_t)n;
+                if (client.head_got < 4) continue;
+                client.frame_len = (size_t)client.head[0] << 24 | (size_t)client.head[1] << 16 | (size_t)client.head[2] << 8 | client.head[3];
+                if (client.frame_len > QS_MAX_FRAME) return false;
+                client.frame = malloc(client.frame_len ? client.frame_len : 1);
+                client.frame_got = 0;
+                if (!client.frame) return false;
             }
         } else {
-            n = c->frame_len > c->frame_got ? recv(c->fd, c->frame + c->frame_got, c->frame_len - c->frame_got, MSG_DONTWAIT) : 0;
-            if (n > 0) c->frame_got += (size_t)n;
+            n = client.frame_len > client.frame_got
+                    ? recv(client.fd, client.frame + client.frame_got, client.frame_len - client.frame_got, MSG_DONTWAIT)
+                    : 0;
+            if (n > 0) client.frame_got += (size_t)n;
         }
-        if (c->head_got == 4 && c->frame_got == c->frame_len) {
-            const bool more = qs_session_frame(c->session, c->frame, c->frame_len);
-            free(c->frame);
-            c->frame = NULL;
-            c->head_got = 0;
+        if (client.head_got == 4 && client.frame_got == client.frame_len) {
+            const bool more = qs_session_frame(client.session, client.frame, client.frame_len);
+            free(client.frame);
+            client.frame = NULL;
+            client.head_got = 0;
             if (!more) return false;
+            if (client.link != LINK_TCP) return true;
             continue;
         }
         if (n == 0) return false; /* closed by the phone */
         if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+    }
+}
+
+static bool read_exact(int fd, uint8_t *buf, size_t len)
+{
+    while (len) {
+        const ssize_t n = recv(fd, buf, len, 0);
+        if (n <= 0) return false;
+        buf += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+/* A connection to our hotspot while a Bluetooth phone was offered it: it should introduce itself first. */
+static void hotspot_connection(int fd)
+{
+    struct timeval tv = {.tv_sec = 3, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t head[4], frame[256];
+    size_t len = 0;
+    bool ok = read_exact(fd, head, 4);
+    if (ok) {
+        len = (size_t)head[0] << 24 | (size_t)head[1] << 16 | (size_t)head[2] << 8 | head[3];
+        ok = len <= sizeof(frame) && read_exact(fd, frame, len);
+    }
+    tv.tv_sec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    client.fd = fd;
+    if (ok && qs_session_upgrade_intro(client.session, frame, len, send_tcp, &client.fd)) {
+        ESP_LOGI(TAG, "the phone came over to the hotspot");
+        client.introduced_at = esp_timer_get_time();
+        return;
+    }
+    ESP_LOGW(TAG, "a connection on the hotspot that is not our phone");
+    client.fd = -1;
+    close(fd);
+}
+
+/* ---- Bluetooth ---- */
+
+static void bluetooth_event(const qs_ble_event_t *e)
+{
+    switch (e->type) {
+    case QS_BLE_CONNECTED:
+        if (client.link != LINK_NONE) { qs_ble_disconnect(); break; } /* busy with another phone */
+        client_begin(LINK_BLE);
+        {
+            const qs_weave_cb_t wcb = {.notify = notify, .frame = weave_frame};
+            qs_weave_init(&client.weave, &wcb, QS_WEAVE_MAX_PACKET); /* the packet size is settled on its request */
+        }
+        client.session->cb.send = qs_weave_send;
+        client.session->cb.ctx = &client.weave;
+        /* The hotspot comes up now so it is ready by the time the phone is offered it. */
+        qs_hotspot_t h;
+        client.hotspot = hotspot_start(&h);
+        if (client.hotspot) {
+            struct sockaddr_in addr;
+            socklen_t addr_len = sizeof(addr);
+            if (!getsockname(listener, (struct sockaddr *)&addr, &addr_len)) {
+                h.port = ntohs(addr.sin_port);
+                qs_session_offer_hotspot(client.session, &h);
+            }
+        }
+        break;
+    case QS_BLE_PACKET:
+        if (client.link != LINK_BLE) break; /* after the switch, or from a phone we turned away */
+        client.last_heard = esp_timer_get_time();
+        client.weave.max_packet = qs_ble_max_packet();
+        if (!qs_weave_input(&client.weave, e->data, e->len)) client_close();
+        break;
+    case QS_BLE_DISCONNECTED:
+        if (client.link == LINK_BLE) {
+            /* Gone before moving over. Mid-upgrade it may already be on the hotspot: finish moving. */
+            if (client.introduced_at) qs_session_upgrade_finish(client.session);
+            else {
+                if (!client.session->error && client.session->state < QS_FINISHED)
+                    client.session->error = client.weave.closed ? "PHONE CLOSED IT" : "BLUETOOTH LOST";
+                if (client.session->state < QS_FINISHED) client.session->state = QS_FAILED;
+                client_close();
+            }
+        }
+        client.ble_drop_at = 0;
+        break;
     }
 }
 
@@ -409,12 +629,15 @@ static void set_network_fn(receive_status_t *s, const void *arg)
 {
     const uint8_t *ip = arg;
     snprintf(s->ip, sizeof(s->ip), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
-    s->phase = RECEIVE_READY;
-    s->error[0] = 0;
-    s->last_activity = esp_timer_get_time();
+    s->wifi = RECEIVE_WIFI_JOINED;
+    s->wifi_error[0] = 0;
 }
 
-static void set_ssid_fn(receive_status_t *s, const void *arg) { snprintf(s->ssid, sizeof(s->ssid), "%s", (const char *)arg); s->phase = RECEIVE_JOINING; }
+static void set_ssid_fn(receive_status_t *s, const void *arg)
+{
+    snprintf(s->ssid, sizeof(s->ssid), "%s", (const char *)arg);
+    s->wifi = RECEIVE_WIFI_JOINING;
+}
 
 static bool read_wifi_file(char ssid[33], char password[65])
 {
@@ -427,18 +650,60 @@ static bool read_wifi_file(char ssid[33], char password[65])
     return qs_parse_wifi(text, ssid, password);
 }
 
-static void serve(const uint8_t ip[4])
+/* Joining the home network runs alongside everything else: Bluetooth works meanwhile. */
+typedef struct {
+    bool wanted;
+    bool joined;
+    int attempts;
+    int64_t deadline, retry_at;
+} join_t;
+
+static void join_step(join_t *j, int *mdns, uint8_t ip[4])
 {
-    static const qs_callbacks_t base = {.send = send_all, .offer = offer, .file_begin = file_begin, .file_data = file_data,
-                                        .file_end = file_end, .changed = changed};
-    client_t client = {.fd = -1};
+    if (!j->wanted) return;
+    const EventBits_t bits = xEventGroupGetBits(wifi_events);
+    const int64_t now = esp_timer_get_time();
+    if (bits & GOT_IP) {
+        xEventGroupClearBits(wifi_events, GOT_IP);
+        esp_netif_ip_info_t info;
+        if (esp_netif_get_ip_info(sta, &info) == ESP_OK) {
+            memcpy(ip, &info.ip.addr, 4);
+            j->joined = true;
+            j->attempts = 0;
+            update(set_network_fn, ip);
+            if (*mdns < 0) *mdns = mdns_socket(ip);
+            ESP_LOGI(TAG, "on the home Wi-Fi as %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        }
+    }
+    if (bits & DISCONNECTED) {
+        xEventGroupClearBits(wifi_events, DISCONNECTED);
+        ESP_LOGW(TAG, "home Wi-Fi: reason %u", disconnect_reason);
+        update(set_wifi_error_fn, reason_text(disconnect_reason));
+        if (j->joined) { j->joined = false; j->deadline = now + JOIN_TIMEOUT_US; set_wifi(RECEIVE_WIFI_JOINING); }
+        if (*mdns >= 0) { close(*mdns); *mdns = -1; }
+        j->retry_at = now + 1000000;
+    }
+    if (j->retry_at && now >= j->retry_at && !j->joined) {
+        j->retry_at = 0;
+        if (++j->attempts > JOIN_RETRIES || now > j->deadline) {
+            j->wanted = false; /* Bluetooth carries on */
+            set_wifi(RECEIVE_WIFI_FAILED);
+        } else {
+            esp_wifi_connect();
+        }
+    }
+}
+
+static void serve(void)
+{
     client.session = heap_caps_calloc(1, sizeof(qs_session_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *udp = malloc(1500);
-    const int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int mdns = -1;
+    uint8_t ip[4] = {0};
+    if (net_init()) listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_ANY)};
     socklen_t addr_len = sizeof(addr);
-    const int mdns = mdns_socket(ip);
-    if (!client.session || !udp || listener < 0 || mdns < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(addr)) ||
+    if (!client.session || !udp || listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(addr)) ||
         listen(listener, 2) || getsockname(listener, (struct sockaddr *)&addr, &addr_len)) {
         ESP_LOGE(TAG, "cannot listen: %d", errno);
         set_error("CANNOT LISTEN");
@@ -446,97 +711,135 @@ static void serve(const uint8_t ip[4])
         goto out;
     }
 
-    /* Who we are this time: a fresh endpoint id each time the screen opens, as phones expect. */
+    /* Who we are this time: a fresh endpoint id each time the screen opens, as phones expect. The same on
+     * Bluetooth and on the Wi-Fi, so a phone that sees both sees one frame. */
     static const char alnum[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     char endpoint[4];
     for (int i = 0; i < 4; ++i) endpoint[i] = alnum[esp_random() % 36];
-    uint8_t salt[16];
+    uint8_t salt[16], token[2];
     esp_fill_random(salt, sizeof(salt));
+    esp_fill_random(token, sizeof(token));
     qs_mdns_t svc = {.port = ntohs(addr.sin_port)};
-    memcpy(svc.ip, ip, 4);
     qs_service_name(endpoint, svc.instance);
     snprintf(svc.host, sizeof(svc.host), "inkframe-%c%c%c%c", endpoint[0], endpoint[1], endpoint[2], endpoint[3]);
     for (char *c = svc.host; *c; ++c) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
     qs_endpoint_info(3, RECEIVE_NAME, salt, svc.txt_n, sizeof(svc.txt_n));
-    ESP_LOGI(TAG, "visible as %s on %u.%u.%u.%u:%u", svc.instance, ip[0], ip[1], ip[2], ip[3], svc.port);
 
-    /* Announce at once, then after 1, 2, 4 ... seconds, then every 30 seconds while nobody is connected:
-     * a phone whose share sheet is already open hears about us without asking again. */
-    int64_t next_announce = 0, next_tick = esp_timer_get_time() + 1000000;
-    int64_t gap = 1000000;
+    uint8_t advert[200];
+    const size_t advert_len = qs_ble_advertisement(endpoint, 3, RECEIVE_NAME, salt, token, advert, sizeof(advert));
+    bool bluetooth = advert_len && qs_ble_start(advert, advert_len);
+    update(set_bluetooth_fn, &bluetooth);
+    if (!bluetooth) ESP_LOGE(TAG, "no Bluetooth");
+
+    join_t join = {0};
+    char ssid[33], password[65];
+    if (read_wifi_file(ssid, password)) {
+        update(set_ssid_fn, ssid);
+        join.wanted = sta_start(ssid, password);
+        if (join.wanted) {
+            join.deadline = esp_timer_get_time() + JOIN_TIMEOUT_US;
+            esp_wifi_connect();
+        } else {
+            set_wifi(RECEIVE_WIFI_FAILED);
+        }
+    }
+    memset(password, 0, sizeof(password));
+    uint64_t card_total, card_free;
+    if (esp_vfs_fat_info(STORAGE_ROOT, &card_total, &card_free) != ESP_OK) set_error("NO SD CARD (FAT32)");
+    if (!bluetooth && !join.wanted) {
+        set_error(bluetooth ? "" : "NO BLUETOOTH");
+        set_phase(RECEIVE_FAILED);
+    } else {
+        set_phase(RECEIVE_READY);
+    }
+    ESP_LOGI(TAG, "visible as %s, port %u", svc.instance, svc.port);
+
+    /* mDNS: announce as soon as we are on the network, then after 1, 2, 4 ... seconds, then every 30 seconds
+     * while nobody is connected: a phone whose share sheet is already open hears about us without asking. */
+    int64_t next_announce = 0, next_tick = esp_timer_get_time() + 1000000, gap = 1000000;
+    bool announced_on_network = false;
     while (!stopping) {
+        join_step(&join, &mdns, ip);
         const int64_t now = esp_timer_get_time();
-        if (now >= next_announce && client.fd < 0) {
+        if (mdns >= 0 && !announced_on_network) { memcpy(svc.ip, ip, 4); next_announce = 0; gap = 1000000; announced_on_network = true; }
+        if (mdns < 0) announced_on_network = false;
+        if (mdns >= 0 && now >= next_announce && client.link == LINK_NONE) {
             mdns_send(mdns, udp, qs_mdns_announce(&svc, QS_MDNS_TTL, udp, 1500), NULL);
             next_announce = now + gap;
             gap = gap < 16000000 ? gap * 2 : 30000000;
         }
+
+        qs_ble_event_t e;
+        for (int i = 0; i < 32 && qs_ble_next(&e); ++i) {
+            bluetooth_event(&e);
+            free(e.data);
+        }
+
+        if (client.introduced_at && now - client.introduced_at > WIND_DOWN_US) qs_session_upgrade_finish(client.session);
+        if (client.ble_drop_at && now >= client.ble_drop_at) { client.ble_drop_at = 0; qs_ble_disconnect(); }
         if (now >= next_tick) {
             next_tick = now + 1000000;
-            if (client.fd >= 0 && now - client.last_heard > SILENT_PHONE_US) {
+            if (client.link != LINK_NONE && now - client.last_heard > SILENT_PHONE_US) {
                 if (!client.session->error) client.session->error = "PHONE STOPPED ANSWERING";
                 client.session->state = QS_FAILED;
-                client_close(&client);
-            } else if (client.fd >= 0 && !qs_session_tick(client.session)) {
-                client_close(&client);
+                client_close();
+            } else if (client.link != LINK_NONE && !qs_session_tick(client.session)) {
+                client_close();
             }
         }
+
         fd_set read;
         FD_ZERO(&read);
         FD_SET(listener, &read);
-        FD_SET(mdns, &read);
-        int top = listener > mdns ? listener : mdns;
-        if (client.fd >= 0) { FD_SET(client.fd, &read); if (client.fd > top) top = client.fd; }
-        struct timeval tv = {.tv_sec = 0, .tv_usec = 250000};
+        int top = listener;
+        if (mdns >= 0) { FD_SET(mdns, &read); if (mdns > top) top = mdns; }
+        if (client.link == LINK_TCP) { FD_SET(client.fd, &read); if (client.fd > top) top = client.fd; }
+        /* Bluetooth packets arrive in a queue, not on a socket: look often while a phone is on it. */
+        struct timeval tv = {.tv_sec = 0, .tv_usec = client.link == LINK_BLE || qs_ble_connected() ? 10000 : 100000};
         if (select(top + 1, &read, NULL, NULL, &tv) <= 0) continue;
-        if (FD_ISSET(mdns, &read)) mdns_receive(mdns, &svc, udp, 1500);
+        if (mdns >= 0 && FD_ISSET(mdns, &read)) mdns_receive(mdns, &svc, udp, 1500);
         if (FD_ISSET(listener, &read)) {
             const int fd = accept(listener, NULL, NULL);
-            if (fd >= 0 && client.fd >= 0) close(fd); /* one phone at a time */
-            else if (fd >= 0) {
+            if (fd < 0) {
+            } else if (client.link == LINK_BLE && client.session->upgrade == QS_UPGRADE_OFFERED && client.fd < 0) {
+                const int yes = 1;
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+                hotspot_connection(fd);
+            } else if (client.link != LINK_NONE) {
+                close(fd); /* one phone at a time */
+            } else {
                 const int yes = 1;
                 setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
                 client.fd = fd;
-                client.head_got = 0;
-                client.last_heard = esp_timer_get_time();
-                qs_callbacks_t cb = base;
-                cb.ctx = &client;
-                qs_session_init(client.session, &cb);
-                set_error("");
-                set_phase(RECEIVE_CONNECTED);
-                update(session_fn, client.session);
+                client_begin(LINK_TCP);
+                client.session->cb.send = send_tcp;
+                client.session->cb.ctx = &client.fd;
             }
         }
-        if (client.fd >= 0 && FD_ISSET(client.fd, &read)) {
+        if (client.link == LINK_TCP && FD_ISSET(client.fd, &read)) {
             client.last_heard = esp_timer_get_time();
-            if (!client_read(&client)) client_close(&client);
+            if (!client_read()) client_close();
         }
     }
-    if (client.fd >= 0) client_close(&client);
-    mdns_send(mdns, udp, qs_mdns_announce(&svc, 0, udp, 1500), NULL); /* goodbye */
+    client_close();
+    if (mdns >= 0) mdns_send(mdns, udp, qs_mdns_announce(&svc, 0, udp, 1500), NULL); /* goodbye */
     vTaskDelay(pdMS_TO_TICKS(100));
 out:
+    qs_ble_stop();
     if (listener >= 0) close(listener);
+    listener = -1;
     if (mdns >= 0) close(mdns);
     free(udp);
     free(client.session);
+    client.session = NULL;
 }
 
 static void run(void *arg)
 {
     (void)arg;
-    char ssid[33], password[65];
-    uint8_t ip[4];
-    if (!read_wifi_file(ssid, password)) {
-        set_phase(RECEIVE_NO_WIFI_FILE);
-    } else {
-        update(set_ssid_fn, ssid);
-        if (!qs_crypto_init()) { set_error("NO CRYPTO"); set_phase(RECEIVE_FAILED); }
-        else if (!wifi_join(ssid, password, ip)) { if (!stopping) set_phase(RECEIVE_NO_WIFI); }
-        else { update(set_network_fn, ip); serve(ip); }
-        memset(password, 0, sizeof(password));
-        wifi_leave();
-    }
+    if (!qs_crypto_init()) { set_error("NO CRYPTO"); set_phase(RECEIVE_FAILED); }
+    else serve();
+    wifi_off();
     while (!stopping) vTaskDelay(pdMS_TO_TICKS(100));
     xSemaphoreGive(finished);
     vTaskDelete(NULL);
@@ -548,7 +851,7 @@ bool receive_start(void)
     if (!lock && !(lock = xSemaphoreCreateMutex())) return false;
     if (!finished && !(finished = xSemaphoreCreateBinary())) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
-    status = (receive_status_t){.phase = RECEIVE_JOINING, .last_activity = esp_timer_get_time()};
+    status = (receive_status_t){.phase = RECEIVE_STARTING, .last_activity = esp_timer_get_time()};
     xSemaphoreGive(lock);
     stopping = false;
     if (xTaskCreate(run, "receive", 16 * 1024, NULL, 5, &task) != pdPASS) { task = NULL; return false; }

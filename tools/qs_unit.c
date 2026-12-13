@@ -2,6 +2,7 @@
  * and the mDNS packets (printed as hex for dnspython to check). */
 #include "qs_mdns.h"
 #include "qs_proto.h"
+#include "qs_weave.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -70,6 +71,8 @@ int main(void)
     uint8_t out[600];
     hex("announce", out, qs_mdns_announce(&svc, QS_MDNS_TTL, out, sizeof(out)));
     hex("goodbye", out, qs_mdns_announce(&svc, 0, out, sizeof(out)));
+    const uint8_t token[2] = {0xab, 0xcd};
+    hex("advert", out, qs_ble_advertisement("AbCd", 3, "InkFrame", salt, token, out, sizeof(out)));
     /* Queries come from stdin, one hex line each; answers go out the same way. */
     char line[2048];
     while (fgets(line, sizeof(line), stdin)) {
