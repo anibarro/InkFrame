@@ -35,47 +35,36 @@ static void draw(const receive_status_t *s)
     char line[64], a[24], b[24];
     switch (s->phase) {
     case RECEIVE_OFF:
-    case RECEIVE_JOINING:
-        CENTER(f, 52, "JOINING", 2);
-        CENTER(f, 72, "WI-FI", 2);
-        draw_fitted(f, 104, "", s->ssid, 1);
-        if (s->error[0]) draw_fitted(f, 124, "", s->error, 1);
-        break;
-    case RECEIVE_NO_WIFI_FILE:
-        CENTER(f, 40, "NO WI-FI SET", 2);
-        CENTER(f, 70, "PUT WIFI.TXT ON THE", 1);
-        CENTER(f, 82, "SD CARD WITH TWO LINES:", 1);
-        CENTER(f, 104, "SSID=YOUR NETWORK", 1);
-        CENTER(f, 116, "PASSWORD=ITS PASSWORD", 1);
-        CENTER(f, 138, "2.4 GHZ NETWORKS ONLY", 1);
-        break;
-    case RECEIVE_NO_WIFI:
-        CENTER(f, 46, "NO WI-FI", 2);
-        draw_fitted(f, 80, "", s->ssid, 1);
-        draw_fitted(f, 98, "", s->error[0] ? s->error : "COULD NOT CONNECT", 1);
-        CENTER(f, 128, "CHECK WIFI.TXT", 1);
+    case RECEIVE_STARTING:
+        CENTER(f, 80, "STARTING", 2);
         break;
     case RECEIVE_FAILED:
         CENTER(f, 60, "CANNOT START", 2);
         draw_fitted(f, 96, "", s->error, 1);
         break;
     case RECEIVE_READY:
-        CENTER(f, 38, "ON THE PHONE:", 1);
-        CENTER(f, 54, "SHARE > QUICK", 2);
-        CENTER(f, 74, "SHARE >", 2);
-        CENTER(f, 94, "INKFRAME", 2);
-        if (s->error[0]) draw_fitted(f, 122, "", s->error, 1);
+        CENTER(f, 34, "ON THE PHONE:", 1);
+        CENTER(f, 50, "SHARE > QUICK", 2);
+        CENTER(f, 70, "SHARE >", 2);
+        CENTER(f, 90, "INKFRAME", 2);
+        if (s->error[0]) draw_fitted(f, 114, "", s->error, 1);
         else if (s->saved) {
             snprintf(line, sizeof(line), "SAVED %u PHOTO%s", s->saved, s->saved == 1 ? "" : "S");
-            CENTER(f, 122, line, 1);
-            draw_fitted(f, 134, "LAST: ", s->last_saved, 1);
-        } else {
-            draw_fitted(f, 122, "WI-FI ", s->ssid, 1);
+            CENTER(f, 114, line, 1);
+            draw_fitted(f, 126, "LAST: ", s->last_saved, 1);
         }
-        draw_fitted(f, 152, "", s->ip, 1);
+        /* How phones can reach us: Bluetooth needs nothing; the home Wi-Fi only if wifi.txt names one. */
+        CENTER(f, 142, s->bluetooth ? "BLUETOOTH: ON" : "BLUETOOTH: OFF", 1);
+        switch (s->wifi) {
+        case RECEIVE_WIFI_NONE: break;
+        case RECEIVE_WIFI_JOINING: draw_fitted(f, 154, "JOINING ", s->ssid, 1); break;
+        case RECEIVE_WIFI_JOINED: draw_fitted(f, 154, "WI-FI ", s->ip, 1); break;
+        case RECEIVE_WIFI_FAILED: draw_fitted(f, 154, "WI-FI: ", s->wifi_error[0] ? s->wifi_error : "NOT JOINED", 1); break;
+        }
         break;
     case RECEIVE_CONNECTED:
         draw_fitted(f, 40, "FROM ", s->peer, 1);
+        if (s->link) { snprintf(line, sizeof(line), "OVER %s", s->link); CENTER(f, 150, line, 1); }
         if (s->pin[0]) {
             CENTER(f, 62, "PIN", 2);
             CENTER(f, 86, s->pin, 4);
@@ -98,7 +87,7 @@ static void draw(const receive_status_t *s)
         snprintf(line, sizeof(line), "%s / %s MB", a, b);
         CENTER(f, 106, line, 2);
         if (s->saved) { snprintf(line, sizeof(line), "SAVED %u", s->saved); CENTER(f, 132, line, 1); }
-        snprintf(line, sizeof(line), "PIN %s", s->pin);
+        snprintf(line, sizeof(line), "PIN %s  %s", s->pin, s->link ? s->link : "");
         CENTER(f, 150, line, 1);
         break;
     }
@@ -119,7 +108,7 @@ bool receive_screen(char *last_saved, size_t size)
         const int64_t now = esp_timer_get_time();
         /* Progress alone redraws only every couple of seconds: each refresh takes the panel a moment. */
         const bool only_progress = s.phase == shown.phase && s.phase == RECEIVE_RECEIVING && s.saved == shown.saved &&
-                                   !strcmp(s.file, shown.file) && !strcmp(s.error, shown.error);
+                                   !strcmp(s.file, shown.file) && !strcmp(s.error, shown.error) && s.link == shown.link;
         if (s.version != shown.version && (!only_progress || now - last_draw >= PROGRESS_REDRAW_US) && !input_pending()) {
             draw(&s);
             if (!screen_show()) { ok = false; break; }
@@ -138,7 +127,7 @@ bool receive_screen(char *last_saved, size_t size)
             e.type == IN_SWIPE_RIGHT || (e.type == IN_TAP && e.y >= UI_FOOT_Y))
             break;
     }
-    if (ok && !screen_message("RECEIVE", "TURNING WI-FI OFF", "", "")) ok = false;
+    if (ok && !screen_message("RECEIVE", "TURNING RADIOS OFF", "", "")) ok = false;
     receive_stop();
     receive_status(&s);
     if (s.saved && size) snprintf(last_saved, size, "%s", s.last_saved);

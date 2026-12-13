@@ -8,10 +8,18 @@
 /* Field and enum numbers from the .proto files NearDrop collected from Chromium. */
 enum { OFFLINE_VERSION = 1, OFFLINE_V1 = 2 };
 enum { V1_TYPE = 1, V1_CONNECTION_REQUEST = 2, V1_CONNECTION_RESPONSE = 3, V1_PAYLOAD_TRANSFER = 4,
-       V1_KEEP_ALIVE = 6, V1_DISCONNECTION = 7 };
+       V1_BANDWIDTH_UPGRADE = 5, V1_KEEP_ALIVE = 6, V1_DISCONNECTION = 7 };
 enum { FRAME_CONNECTION_REQUEST = 1, FRAME_CONNECTION_RESPONSE = 2, FRAME_PAYLOAD_TRANSFER = 3,
-       FRAME_KEEP_ALIVE = 5, FRAME_DISCONNECTION = 6 };
-enum { REQUEST_ENDPOINT_INFO = 6 };
+       FRAME_BANDWIDTH_UPGRADE = 4, FRAME_KEEP_ALIVE = 5, FRAME_DISCONNECTION = 6 };
+enum { REQUEST_ENDPOINT_ID = 1, REQUEST_ENDPOINT_INFO = 6 };
+/* Bandwidth upgrade negotiation. */
+enum { BWU_EVENT = 1, BWU_PATH_INFO = 2, BWU_CLIENT_INTRODUCTION = 3, BWU_CLIENT_INTRODUCTION_ACK = 4 };
+enum { BWU_PATH_AVAILABLE = 1, BWU_LAST_WRITE = 2, BWU_SAFE_TO_CLOSE = 3, BWU_INTRODUCTION = 4, BWU_FAILURE = 5,
+       BWU_INTRODUCTION_ACK = 6 };
+enum { PATH_MEDIUM = 1, PATH_HOTSPOT = 2, PATH_SUPPORTS_DISABLING_ENCRYPTION = 7, PATH_SUPPORTS_ACK = 9, MEDIUM_WIFI_HOTSPOT = 3 };
+enum { HOTSPOT_SSID = 1, HOTSPOT_PASSWORD = 2, HOTSPOT_PORT = 3, HOTSPOT_GATEWAY = 4, HOTSPOT_FREQUENCY = 5 };
+enum { INTRODUCTION_ENDPOINT_ID = 1 };
+enum { DISCONNECTION_REQUEST_SAFE = 1, DISCONNECTION_ACK_SAFE = 2 };
 enum { RESPONSE_STATUS = 1, RESPONSE_RESPONSE = 3, RESPONSE_OS_INFO = 4, RESPONSE_ACCEPT = 1, OS_LINUX = 100 };
 enum { PT_PACKET_TYPE = 1, PT_HEADER = 2, PT_CHUNK = 3, PT_CONTROL = 4, PACKET_DATA = 1, PACKET_CONTROL = 2 };
 enum { CONTROL_ERROR = 1, CONTROL_CANCELED = 2 };
@@ -197,15 +205,31 @@ static void changed(qs_session_t *s)
     if (s->cb.changed) s->cb.changed(s->cb.ctx, s);
 }
 
-static bool send_raw(qs_session_t *s, const uint8_t *msg, size_t len)
+static bool send_with(bool (*send)(void *, const uint8_t *, size_t), void *ctx, const uint8_t *msg, size_t len)
 {
     const uint8_t prefix[4] = {(uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len};
-    if (!s->cb.send(s->cb.ctx, prefix, 4) || !s->cb.send(s->cb.ctx, msg, len)) {
+    return send(ctx, prefix, 4) && send(ctx, msg, len);
+}
+
+static bool send_raw(qs_session_t *s, const uint8_t *msg, size_t len)
+{
+    if (!send_with(s->cb.send, s->cb.ctx, msg, len)) {
         fail(s, "CONNECTION LOST");
         return false;
     }
     s->ticks_since_send = 0;
     return true;
+}
+
+/* An offline frame in the clear, whatever the session's state (the upgrade's own messages). False if it could
+ * not be sent; the session's state is left alone. */
+static bool send_plain(const pb_writer_t *v1, bool (*send)(void *, const uint8_t *, size_t), void *ctx)
+{
+    uint8_t frame_buf[64];
+    pb_writer_t frame = pb_writer(frame_buf, sizeof(frame_buf));
+    pb_put_varint(&frame, OFFLINE_VERSION, 1);
+    pb_put_message(&frame, OFFLINE_V1, v1);
+    return !frame.overflow && send_with(send, ctx, frame.buf, frame.len);
 }
 
 /* An offline frame: in the clear during the handshake, else inside a secure message. */
@@ -300,6 +324,43 @@ static bool send_sharing(qs_session_t *s, const pb_writer_t *v1frame)
     return true;
 }
 
+/* A bandwidth upgrade message with only its event (LAST_WRITE, SAFE_TO_CLOSE), encrypted on the current link. */
+static bool send_upgrade_event(qs_session_t *s, int event)
+{
+    uint8_t b_buf[4], v1_buf[16];
+    pb_writer_t b = pb_writer(b_buf, sizeof(b_buf));
+    pb_put_varint(&b, BWU_EVENT, (uint64_t)event);
+    pb_writer_t v1 = pb_writer(v1_buf, sizeof(v1_buf));
+    pb_put_varint(&v1, V1_TYPE, FRAME_BANDWIDTH_UPGRADE);
+    pb_put_message(&v1, V1_BANDWIDTH_UPGRADE, &b);
+    return send_offline(s, &v1);
+}
+
+static bool send_hotspot_offer(qs_session_t *s)
+{
+    const qs_hotspot_t *h = &s->hotspot;
+    uint8_t cred_buf[160], path_buf[200], b_buf[220], v1_buf[240];
+    pb_writer_t cred = pb_writer(cred_buf, sizeof(cred_buf));
+    pb_put_string(&cred, HOTSPOT_SSID, h->ssid);
+    pb_put_string(&cred, HOTSPOT_PASSWORD, h->password);
+    pb_put_varint(&cred, HOTSPOT_PORT, (uint64_t)(int64_t)h->port);
+    pb_put_string(&cred, HOTSPOT_GATEWAY, h->gateway);
+    pb_put_varint(&cred, HOTSPOT_FREQUENCY, (uint64_t)(int64_t)h->frequency);
+    pb_writer_t path = pb_writer(path_buf, sizeof(path_buf));
+    pb_put_varint(&path, PATH_MEDIUM, MEDIUM_WIFI_HOTSPOT);
+    pb_put_message(&path, PATH_HOTSPOT, &cred);
+    pb_put_varint(&path, PATH_SUPPORTS_DISABLING_ENCRYPTION, 0);
+    pb_put_varint(&path, PATH_SUPPORTS_ACK, 1);
+    pb_writer_t b = pb_writer(b_buf, sizeof(b_buf));
+    pb_put_varint(&b, BWU_EVENT, BWU_PATH_AVAILABLE);
+    pb_put_message(&b, BWU_PATH_INFO, &path);
+    pb_writer_t v1 = pb_writer(v1_buf, sizeof(v1_buf));
+    pb_put_varint(&v1, V1_TYPE, FRAME_BANDWIDTH_UPGRADE);
+    pb_put_message(&v1, V1_BANDWIDTH_UPGRADE, &b);
+    if (cred.overflow || path.overflow || b.overflow || v1.overflow) { fail(s, "FRAME TOO LARGE"); return false; }
+    return send_offline(s, &v1);
+}
+
 static bool send_response(qs_session_t *s, qs_answer_t answer)
 {
     uint8_t r_buf[4], v1_buf[16];
@@ -377,6 +438,12 @@ static bool on_connection_request(qs_session_t *s, const uint8_t *frame, size_t 
         s->peer[n] = 0;
     }
     if (!s->peer[0]) snprintf(s->peer, sizeof(s->peer), "PHONE");
+    const uint8_t *id;
+    size_t id_len;
+    if (pb_get_bytes(req, req_len, REQUEST_ENDPOINT_ID, &id, &id_len) && id_len < sizeof(s->peer_id)) {
+        memcpy(s->peer_id, id, id_len);
+        s->peer_id[id_len] = 0;
+    }
     s->state = QS_WAIT_CLIENT_INIT;
     changed(s);
     return true;
@@ -575,6 +642,11 @@ static bool on_connection_response(qs_session_t *s, const uint8_t *frame, size_t
     pb_put_message(&sv1, SV1_PAIRED_ENCRYPTION, &p);
     if (!send_sharing(s, &sv1)) return false;
     s->state = QS_WAIT_PAIRED_KEY;
+    /* Off Bluetooth as soon as we can: the phone joins our hotspot while the pairing goes on. */
+    if (s->offer_hotspot && s->peer_id[0]) {
+        if (!send_hotspot_offer(s)) return false;
+        s->upgrade = QS_UPGRADE_OFFERED;
+    }
     changed(s); /* the PIN */
     return true;
 }
@@ -773,6 +845,88 @@ static bool on_payload(qs_session_t *s, const uint8_t *pt, size_t len)
     return false;
 }
 
+/* ---- Bandwidth upgrade ---- */
+
+void qs_session_offer_hotspot(qs_session_t *s, const qs_hotspot_t *hotspot)
+{
+    s->hotspot = *hotspot;
+    s->offer_hotspot = true;
+}
+
+/* The old link is done: say so in the clear on it, as Nearby does, then move to the new one. */
+static bool switch_links(qs_session_t *s)
+{
+    uint8_t d_buf[8], v1_buf[16];
+    pb_writer_t d = pb_writer(d_buf, sizeof(d_buf));
+    pb_put_varint(&d, DISCONNECTION_REQUEST_SAFE, 0);
+    pb_put_varint(&d, DISCONNECTION_ACK_SAFE, 0);
+    pb_writer_t v1 = pb_writer(v1_buf, sizeof(v1_buf));
+    pb_put_varint(&v1, V1_TYPE, FRAME_DISCONNECTION);
+    pb_put_message(&v1, V1_DISCONNECTION, &d);
+    (void)send_plain(&v1, s->cb.send, s->cb.ctx); /* best effort: the old link may be gone already */
+    s->cb.send = s->send_new;
+    s->cb.ctx = s->send_new_ctx;
+    s->upgrade = QS_UPGRADE_DONE;
+    s->ticks_since_send = 0;
+    if (s->cb.switch_channel) s->cb.switch_channel(s->send_new_ctx);
+    return true;
+}
+
+static bool on_upgrade_event(qs_session_t *s, int event)
+{
+    switch (event) {
+    case BWU_LAST_WRITE: /* the phone wrote its last on the old link */
+        return s->upgrade == QS_UPGRADE_INTRODUCED ? send_upgrade_event(s, BWU_SAFE_TO_CLOSE) : true;
+    case BWU_SAFE_TO_CLOSE:
+        return s->upgrade == QS_UPGRADE_INTRODUCED ? switch_links(s) : true;
+    case BWU_FAILURE: /* the phone could not join: carry on over Bluetooth */
+        if (s->upgrade == QS_UPGRADE_OFFERED) s->upgrade = QS_UPGRADE_NONE;
+        return true;
+    default:
+        return true;
+    }
+}
+
+bool qs_session_upgrade_intro(qs_session_t *s, const uint8_t *frame, size_t len,
+                              bool (*send_new)(void *ctx, const uint8_t *data, size_t len), void *new_ctx)
+{
+    if (s->upgrade != QS_UPGRADE_OFFERED) return false;
+    const uint8_t *v1, *b, *intro, *id;
+    size_t v1_len, b_len, intro_len, id_len;
+    uint64_t type, event;
+    if (!pb_get_bytes(frame, len, OFFLINE_V1, &v1, &v1_len) || !pb_get_varint(v1, v1_len, V1_TYPE, &type) ||
+        type != FRAME_BANDWIDTH_UPGRADE || !pb_get_bytes(v1, v1_len, V1_BANDWIDTH_UPGRADE, &b, &b_len) ||
+        !pb_get_varint(b, b_len, BWU_EVENT, &event) || event != BWU_INTRODUCTION ||
+        !pb_get_bytes(b, b_len, BWU_CLIENT_INTRODUCTION, &intro, &intro_len) ||
+        !pb_get_bytes(intro, intro_len, INTRODUCTION_ENDPOINT_ID, &id, &id_len) || id_len != strlen(s->peer_id) ||
+        memcmp(id, s->peer_id, id_len))
+        return false;
+    uint8_t b_buf[8], v1_buf[16];
+    pb_writer_t ack = pb_writer(b_buf, sizeof(b_buf));
+    pb_put_varint(&ack, BWU_EVENT, BWU_INTRODUCTION_ACK);
+    pb_put_bytes(&ack, BWU_CLIENT_INTRODUCTION_ACK, NULL, 0);
+    pb_writer_t out = pb_writer(v1_buf, sizeof(v1_buf));
+    pb_put_varint(&out, V1_TYPE, FRAME_BANDWIDTH_UPGRADE);
+    pb_put_message(&out, V1_BANDWIDTH_UPGRADE, &ack);
+    if (!send_plain(&out, send_new, new_ctx)) return false;
+    s->send_new = send_new;
+    s->send_new_ctx = new_ctx;
+    s->upgrade = QS_UPGRADE_INTRODUCED;
+    /* Our last write on the old link. If that link is already gone, carry straight on over the new one. */
+    const qs_state_t state = s->state;
+    if (!send_upgrade_event(s, BWU_LAST_WRITE)) {
+        s->state = state;
+        s->error = NULL;
+        (void)switch_links(s);
+    }
+    return true;
+}
+
+void qs_session_upgrade_finish(qs_session_t *s)
+{
+    if (s->upgrade == QS_UPGRADE_INTRODUCED) (void)switch_links(s);
+}
+
 static bool on_secure_message(qs_session_t *s, const uint8_t *frame, size_t len)
 {
     const uint8_t *hb, *sig, *header, *body, *iv;
@@ -825,8 +979,14 @@ static bool on_secure_message(qs_session_t *s, const uint8_t *frame, size_t len)
             else fail(s, s->state == QS_RECEIVING ? "PHONE STOPPED SENDING" : "PHONE CLOSED IT");
             changed(s);
             break;
+        case FRAME_BANDWIDTH_UPGRADE: {
+            uint64_t event = 0;
+            if (pb_get_bytes(v1, v1_len, V1_BANDWIDTH_UPGRADE, &sub, &sub_len)) (void)pb_get_varint(sub, sub_len, BWU_EVENT, &event);
+            ok = on_upgrade_event(s, (int)event);
+            break;
+        }
         default:
-            ok = true; /* bandwidth upgrades and the like: we stay on Wi-Fi */
+            ok = true; /* anything newer: ignored */
             break;
         }
     }

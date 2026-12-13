@@ -34,3 +34,19 @@ CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
 # Wi-Fi for receiving photos with Quick Share (only while the RECEIVE screen is open). Its buffers and
 # lwIP's go to PSRAM where they can, so the internal RAM the panel and video need stays free.
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
+# Bluetooth LE (NimBLE) for receiving with no Wi-Fi network: the frame advertises itself as a Quick Share
+# receiver and serves its GATT socket; the phone then moves to a hotspot of ours. Only the peripheral
+# role, two connections (two connectable advertising sets each need one; a second phone is turned away), and extended advertising (the full receiver advertisement does not fit a legacy one).
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=517
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=y
+CONFIG_BT_NIMBLE_EXT_ADV=y
+CONFIG_BT_NIMBLE_MAX_EXT_ADV_INSTANCES=2
+CONFIG_BT_NIMBLE_EXT_ADV_MAX_SIZE=251
+CONFIG_BT_NIMBLE_NVS_PERSIST=n
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
