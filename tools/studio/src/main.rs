@@ -105,8 +105,29 @@ fn title_of(path: &Path) -> String {
     path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// A name the user typed, made safe as a file name on the card (FAT32).
+fn clean_title(typed: &str) -> String {
+    let s: String = typed.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    s.trim().trim_end_matches(['.', ' ']).chars().take(200).collect()
+}
+
 fn extension(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// The card folder an item is converted into, or None for a file already on the card.
+fn card_dir(kind: &Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Photo(..) => Some("photos"),
+        Kind::Video(..) => Some("videos"),
+        Kind::Card(..) => None,
+    }
+}
+
+/// Whether another item going into the same card folder already has this name (FAT32 ignores case).
+fn title_taken(items: &[(u64, &'static str, String)], id: u64, dir: &str, title: &str) -> bool {
+    let title = title.to_lowercase();
+    items.iter().any(|(other, d, t)| *other != id && *d == dir && *t == title)
 }
 
 enum Kind {
@@ -129,6 +150,8 @@ struct Item {
     id: u64,
     path: PathBuf,
     name: String,
+    /// The file name on the card, without its extension; the user can rename it.
+    title: String,
     kind: Kind,
     status: Status,
 }
@@ -164,6 +187,8 @@ enum Work {
 struct App {
     items: Vec<Item>,
     selected: Option<usize>,
+    /// The item being renamed in the list, and the text typed so far.
+    renaming: Option<(u64, String)>,
     next_id: u64,
     output: Option<PathBuf>,
     panel: Panel,
@@ -202,6 +227,7 @@ impl App {
         App {
             items: Vec::new(),
             selected: None,
+            renaming: None,
             next_id: 1,
             output: None,
             panel: Panel::default(),
@@ -262,7 +288,18 @@ impl App {
         };
         match kind {
             Ok(kind) => {
-                self.items.push(Item { id: self.next_id, path, name, kind, status: Status::Ready });
+                // Give it a name no other item has in its card folder, like "beach-2".
+                let names = self.card_names();
+                let stem = title_of(&path);
+                let mut title = stem.clone();
+                if let Some(dir) = card_dir(&kind) {
+                    let mut n = 2;
+                    while title_taken(&names, 0, dir, &title) {
+                        title = format!("{stem}-{n}");
+                        n += 1;
+                    }
+                }
+                self.items.push(Item { id: self.next_id, path, name, title, kind, status: Status::Ready });
                 self.next_id += 1;
                 if self.selected.is_none() {
                     self.selected = Some(self.items.len() - 1);
@@ -270,6 +307,11 @@ impl App {
             }
             Err(e) => self.message = format!("{name}: {e}"),
         }
+    }
+
+    /// Each convertible item's id, card folder and lower-case name.
+    fn card_names(&self) -> Vec<(u64, &'static str, String)> {
+        self.items.iter().filter_map(|i| card_dir(&i.kind).map(|d| (i.id, d, i.title.to_lowercase()))).collect()
     }
 
     fn add_folder(&mut self, dir: &Path) {
@@ -345,7 +387,7 @@ impl App {
                 Kind::Video(..) => ("videos", "ibv"),
                 Kind::Card(..) => continue,
             };
-            let stem = title_of(&item.path);
+            let stem = item.title.clone();
             let mut target = root.join(dir).join(format!("{stem}.{ext}"));
             let mut n = 2;
             while used.iter().any(|u| u.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy())) {
@@ -477,15 +519,86 @@ impl eframe::App for App {
             ui.heading("Files");
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut remove = None;
-                for (i, item) in self.items.iter().enumerate() {
+                let names = self.card_names();
+                let mut rename_note = None;
+                for (i, item) in self.items.iter_mut().enumerate() {
+                    let convertible = !matches!(item.kind, Kind::Card(..));
                     ui.horizontal(|ui| {
                         let icon = match item.kind {
                             Kind::Photo(..) => "🖼",
                             Kind::Video(..) => "🎞",
                             Kind::Card(..) => "▶",
                         };
-                        if ui.selectable_label(self.selected == Some(i), format!("{icon} {}", item.name)).clicked() {
-                            self.selected = Some(i);
+                        match &mut self.renaming {
+                            Some((id, text)) if *id == item.id => {
+                                ui.label(icon);
+                                let wanted = clean_title(text);
+                                let dir = card_dir(&item.kind).unwrap_or("");
+                                let taken = !wanted.is_empty() && title_taken(&names, item.id, dir, &wanted);
+                                let mut field = egui::TextEdit::singleline(text).desired_width(150.0).hint_text(title_of(&item.path));
+                                if taken {
+                                    field = field.text_color(Color32::from_rgb(230, 110, 100));
+                                }
+                                let mut out = field.show(ui);
+                                let edit = out.response.clone();
+                                if !edit.has_focus() && !edit.lost_focus() {
+                                    // Just opened: focus it with the whole name selected, so typing replaces it.
+                                    edit.request_focus();
+                                    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                                    out.state.cursor.set_char_range(Some(all));
+                                    out.state.store(ui.ctx(), edit.id);
+                                }
+                                if taken {
+                                    rename_note = Some(format!("Another file in /{dir} is already called \"{wanted}\". Choose another name, or press Esc."));
+                                }
+                                if edit.lost_focus() {
+                                    // Enter or a click elsewhere keeps the name; Esc keeps the old one.
+                                    let escape = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                                    if escape || !taken {
+                                        if !escape {
+                                            // An empty name goes back to the file's own, unless another item has that.
+                                            let own = title_of(&item.path);
+                                            item.title = if !wanted.is_empty() {
+                                                wanted
+                                            } else if !title_taken(&names, item.id, dir, &own) {
+                                                own
+                                            } else {
+                                                item.title.clone()
+                                            };
+                                        }
+                                        self.renaming = None;
+                                        rename_note = Some(String::new());
+                                    }
+                                    // A name in use keeps the box open (it takes the focus back next frame).
+                                }
+                            }
+                            _ => {
+                                let ext = match item.kind {
+                                    Kind::Photo(..) => ".jpg",
+                                    Kind::Video(..) => ".ibv",
+                                    Kind::Card(..) => "",
+                                };
+                                let label = if convertible && item.title != title_of(&item.path) {
+                                    format!("{icon} {}{ext}", item.title)
+                                } else {
+                                    format!("{icon} {}", item.name)
+                                };
+                                let was_selected = self.selected == Some(i);
+                                let mut resp = ui.selectable_label(was_selected, label);
+                                if convertible {
+                                    resp = resp.on_hover_text(if item.title != title_of(&item.path) {
+                                        format!("From {}. Click again to rename it.", item.name)
+                                    } else {
+                                        "Click again to rename it on the card.".into()
+                                    });
+                                }
+                                if resp.clicked() {
+                                    if was_selected && convertible && !running {
+                                        self.renaming = Some((item.id, item.title.clone()));
+                                    }
+                                    self.selected = Some(i);
+                                }
+                            }
                         }
                         if !running && ui.small_button("🗑").on_hover_text("Remove from the list").clicked() {
                             remove = Some(i);
@@ -507,8 +620,20 @@ impl eframe::App for App {
                         }
                     }
                 }
+                match rename_note {
+                    Some(n) if n.is_empty() => {
+                        if self.message.starts_with("Another file in /") {
+                            self.message.clear();
+                        }
+                    }
+                    Some(n) => self.message = n,
+                    None => {}
+                }
                 if let Some(i) = remove {
-                    self.items.remove(i);
+                    let gone = self.items.remove(i);
+                    if self.renaming.as_ref().is_some_and(|(id, _)| *id == gone.id) {
+                        self.renaming = None;
+                    }
                     self.selected = match self.selected {
                         Some(s) if s > i => Some(s - 1),
                         Some(s) if s == i => (!self.items.is_empty()).then(|| i.min(self.items.len() - 1)),
