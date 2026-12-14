@@ -4,7 +4,7 @@ pillow-heif, ...) becomes an upright, baseline JPEG small enough to decode quick
 
     python3 tools/photo_prep.py ~/Pictures/holiday /path/to/sdcard/photos
 
-The board reads baseline JPEGs itself, so this is optional: use it for files it refuses, or to
+The board reads JPEGs (baseline and progressive) and PNGs itself, so this is optional: use it for files it refuses, or to
 make photos open faster. Pass --square to crop to the panel shape here instead of on the board.
 """
 import argparse

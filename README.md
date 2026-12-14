@@ -48,7 +48,7 @@ The folders:
 | `/photos` | JPEG and PNG files (`.jpg`, `.jpeg`, `.png`), shown in name order. A 200×200 PNG made only of black, dark gray, light gray and white (0, 85, 170, 255) is shown pixel for pixel, in four grays or black and white as its shades need; InkFrame Studio saves one beside each JPEG, and when `name.png` and `name.jpg` are both there only the PNG is shown |
 | `/videos` | `.ibv` files made by `tools/video_convert.py` (see [docs/video.md](docs/video.md)) |
 
-The board decodes baseline JPEGs itself, at any size and the right way up (it reads the EXIF orientation). Progressive JPEGs, and formats like PNG or HEIC, need converting first. The prep script does that, and it also makes photos open faster:
+The board decodes JPEGs itself, baseline and progressive (WhatsApp saves its photos progressive), at any size and the right way up (it reads the EXIF orientation). Other formats like HEIC need converting first. The prep script does that, and it also makes photos open faster:
 
 ```sh
 python3 tools/photo_prep.py ~/Pictures/holiday /path/to/sdcard/photos

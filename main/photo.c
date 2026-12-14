@@ -54,6 +54,10 @@ photo_result_t photo_show(const char *name)
         orientation = image_exif_orientation(head, n);
         status = fseek(f, 0, SEEK_SET) ? IMAGE_BAD
                                        : image_decode_jpeg(file_read, f, orientation, s->photo_whole, gray, &w, &h);
+        /* Progressive (as WhatsApp saves photos): our own decoder, from the start again. */
+        if (status == IMAGE_UNSUPPORTED)
+            status = fseek(f, 0, SEEK_SET) ? IMAGE_BAD
+                                           : image_decode_jpeg_progressive(file_read, f, orientation, s->photo_whole, gray, &w, &h);
     }
     fclose(f);
     heap_caps_free(head);

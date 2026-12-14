@@ -1,6 +1,7 @@
 #include "image.h"
 #include "tjpgd.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -196,6 +197,515 @@ image_status_t image_decode_jpeg(image_read_t read, void *ctx, unsigned orientat
 done:
     big_free(d.pixels);
     big_free(pool);
+    return status;
+}
+
+/* ---- Progressive JPEG (luma only, reduced) ----
+ *
+ * TJpgDec reads only baseline JPEGs; phones send progressive ones too (WhatsApp saves every photo that way).
+ * A progressive file holds the whole picture's coefficients until its last scan, so this decoder keeps only
+ * what a 200 pixel panel can use: the luma component, and of each 8x8 block only the k x k lowest
+ * frequencies (k = 1, 2, 4 or 8, the smallest that still gives one source pixel per panel pixel), which an
+ * inverse DCT of size k turns into k x k pixels. Colour scans are skipped or read and dropped. Successive
+ * approximation needs to know which coefficients are already nonzero, so each block also keeps a 64-bit
+ * mask of those, kept or not. */
+
+#define PROG_MAX_BLOCKS (1u << 19) /* 33 megapixels of luma */
+
+typedef struct {
+    uint8_t bits[17];      /* codes of each length 1..16 */
+    uint8_t vals[256];
+    int32_t maxcode[18];   /* largest code of each length, -1 if none */
+    int32_t valptr[17];    /* index in vals of the first code of each length */
+    int32_t mincode[17];
+    bool defined;
+} prog_huff_t;
+
+typedef struct {
+    uint8_t id, h, v, tq;
+    unsigned bw, bh;       /* blocks across and down for this component alone */
+    int dc_pred;
+} prog_comp_t;
+
+typedef struct {
+    image_read_t read;
+    void *ctx;
+    uint8_t buf[4096];
+    size_t pos, len;
+    bool eof;
+    /* entropy-coded data */
+    uint32_t bit_buf;
+    int bit_count;
+    int marker;            /* a marker met inside entropy-coded data, -1 if none */
+    uint16_t qt[4][64];    /* natural order */
+    prog_huff_t dc[4], ac[4];
+    prog_comp_t comp[4];
+    unsigned ncomp, width, height, hmax, vmax, mcux, mcuy, restart;
+    unsigned k;            /* kept frequencies per axis */
+    unsigned ybw, ybh;     /* luma blocks stored: padded to whole MCUs */
+    int16_t *coef;         /* luma, k*k per block */
+    uint64_t *nonzero;     /* luma, per block, bit = natural index */
+    unsigned eobrun;
+    bool frame;
+} prog_t;
+
+static const uint8_t ZIGZAG[64] = {
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+};
+
+static int prog_byte(prog_t *p)
+{
+    if (p->pos == p->len) {
+        if (p->eof) return -1;
+        p->len = p->read(p->ctx, p->buf, sizeof(p->buf));
+        p->pos = 0;
+        if (!p->len) { p->eof = true; return -1; }
+    }
+    return p->buf[p->pos++];
+}
+
+static int prog_u16(prog_t *p)
+{
+    const int a = prog_byte(p), b = prog_byte(p);
+    return a < 0 || b < 0 ? -1 : a << 8 | b;
+}
+
+static bool prog_skip(prog_t *p, unsigned n)
+{
+    while (n--)
+        if (prog_byte(p) < 0) return false;
+    return true;
+}
+
+/* Entropy-coded bits, most significant first; stuffed zero bytes dropped; at a marker, zeros. */
+static void prog_fill(prog_t *p)
+{
+    while (p->bit_count <= 24) {
+        int c = 0;
+        if (p->marker < 0) {
+            c = prog_byte(p);
+            if (c < 0) { p->marker = 0xd9; c = 0; } /* a cut-off file ends like one that is complete */
+            else if (c == 0xff) {
+                int n = prog_byte(p);
+                while (n == 0xff) n = prog_byte(p);
+                if (n != 0) { p->marker = n < 0 ? 0xd9 : n; c = 0; }
+            }
+        }
+        p->bit_buf |= (uint32_t)c << (24 - p->bit_count);
+        p->bit_count += 8;
+    }
+}
+
+static unsigned prog_bits(prog_t *p, unsigned n)
+{
+    if (!n) return 0;
+    prog_fill(p);
+    const unsigned v = p->bit_buf >> (32 - n);
+    p->bit_buf <<= n;
+    p->bit_count -= (int)n;
+    return v;
+}
+
+static int prog_extend(unsigned v, unsigned s) { return s && v < (1u << (s - 1)) ? (int)v - (int)(1u << s) + 1 : (int)v; }
+
+static int prog_decode(prog_t *p, const prog_huff_t *h)
+{
+    if (!h->defined) return -1;
+    int32_t code = 0;
+    for (unsigned len = 1; len <= 16; ++len) {
+        code = code << 1 | (int32_t)prog_bits(p, 1);
+        if (h->maxcode[len] >= 0 && code <= h->maxcode[len] && code >= h->mincode[len])
+            return h->vals[h->valptr[len] + code - h->mincode[len]];
+    }
+    return -1;
+}
+
+static bool prog_dht(prog_t *p, unsigned len)
+{
+    while (len > 17) {
+        const int tc_th = prog_byte(p);
+        if (tc_th < 0 || (tc_th & 15) > 3 || tc_th >> 4 > 1) return false;
+        prog_huff_t *h = tc_th >> 4 ? &p->ac[tc_th & 15] : &p->dc[tc_th & 15];
+        unsigned total = 0;
+        for (unsigned i = 1; i <= 16; ++i) {
+            const int b = prog_byte(p);
+            if (b < 0) return false;
+            h->bits[i] = (uint8_t)b;
+            total += (unsigned)b;
+        }
+        if (total > 256 || 17 + total > len) return false;
+        for (unsigned i = 0; i < total; ++i) {
+            const int v = prog_byte(p);
+            if (v < 0) return false;
+            h->vals[i] = (uint8_t)v;
+        }
+        int32_t code = 0, index = 0;
+        for (unsigned l = 1; l <= 16; ++l) {
+            h->valptr[l] = index;
+            h->mincode[l] = code;
+            code += h->bits[l];
+            index += h->bits[l];
+            h->maxcode[l] = h->bits[l] ? code - 1 : -1;
+            if (code > (1 << l)) return false;
+            code <<= 1;
+        }
+        h->defined = true;
+        len -= 17 + total;
+    }
+    return len == 0;
+}
+
+static bool prog_dqt(prog_t *p, unsigned len)
+{
+    while (len > 0) {
+        const int pq_tq = prog_byte(p);
+        if (pq_tq < 0 || (pq_tq & 15) > 3) return false;
+        const bool wide = pq_tq >> 4;
+        if (len < 1 + 64u * (wide ? 2 : 1)) return false;
+        for (unsigned i = 0; i < 64; ++i) {
+            const int q = wide ? prog_u16(p) : prog_byte(p);
+            if (q < 0) return false;
+            p->qt[pq_tq & 15][ZIGZAG[i]] = (uint16_t)q;
+        }
+        len -= 1 + 64u * (wide ? 2 : 1);
+    }
+    return true;
+}
+
+static image_status_t prog_sof(prog_t *p, unsigned len, unsigned orientation, bool whole)
+{
+    if (len < 6) return IMAGE_BAD;
+    const int precision = prog_byte(p), h = prog_u16(p), w = prog_u16(p), n = prog_byte(p);
+    if (precision != 8 || h <= 0 || w <= 0 || (n != 1 && n != 3) || len != 6 + 3u * (unsigned)n) return precision == 8 ? IMAGE_BAD : IMAGE_UNSUPPORTED;
+    p->width = (unsigned)w;
+    p->height = (unsigned)h;
+    p->ncomp = (unsigned)n;
+    p->hmax = p->vmax = 1;
+    for (unsigned i = 0; i < p->ncomp; ++i) {
+        const int id = prog_byte(p), hv = prog_byte(p), tq = prog_byte(p);
+        if (id < 0 || hv < 0 || tq < 0 || (hv >> 4) < 1 || (hv >> 4) > 4 || (hv & 15) < 1 || (hv & 15) > 4 || tq > 3) return IMAGE_BAD;
+        p->comp[i] = (prog_comp_t){.id = (uint8_t)id, .h = (uint8_t)(hv >> 4), .v = (uint8_t)(hv & 15), .tq = (uint8_t)tq};
+        if (p->comp[i].h > p->hmax) p->hmax = p->comp[i].h;
+        if (p->comp[i].v > p->vmax) p->vmax = p->comp[i].v;
+    }
+    /* Luma at full resolution, as every camera and app writes it. */
+    if (p->comp[0].h != p->hmax || p->comp[0].v != p->vmax) return IMAGE_UNSUPPORTED;
+    p->mcux = (p->width + 8 * p->hmax - 1) / (8 * p->hmax);
+    p->mcuy = (p->height + 8 * p->vmax - 1) / (8 * p->vmax);
+    for (unsigned i = 0; i < p->ncomp; ++i) {
+        prog_comp_t *c = &p->comp[i];
+        const unsigned cw = (p->width * c->h + p->hmax - 1) / p->hmax, ch = (p->height * c->v + p->vmax - 1) / p->vmax;
+        c->bw = (cw + 7) / 8;
+        c->bh = (ch + 7) / 8;
+    }
+    p->ybw = p->mcux * p->comp[0].h;
+    p->ybh = p->mcuy * p->comp[0].v;
+    if ((size_t)p->ybw * p->ybh > PROG_MAX_BLOCKS) return IMAGE_TOO_BIG;
+    const bool turned = orientation >= 5;
+    const unsigned ow = turned ? p->height : p->width, oh = turned ? p->width : p->height;
+    const unsigned need = whole ? (ow > oh ? ow : oh) : (ow < oh ? ow : oh);
+    p->k = 1;
+    while (p->k < 8 && need * p->k / 8 < IMAGE_SIZE) p->k *= 2;
+    const size_t blocks = (size_t)p->ybw * p->ybh;
+    p->coef = big_alloc(blocks * p->k * p->k * sizeof(int16_t));
+    p->nonzero = big_alloc(blocks * sizeof(uint64_t));
+    if (!p->coef || !p->nonzero) return IMAGE_NO_MEMORY;
+    memset(p->coef, 0, blocks * p->k * p->k * sizeof(int16_t));
+    memset(p->nonzero, 0, blocks * sizeof(uint64_t));
+    p->frame = true;
+    return IMAGE_OK;
+}
+
+/* The kept coefficient at natural index z of a luma block, or NULL when it is not kept. */
+static inline int16_t *prog_kept(prog_t *p, size_t block, unsigned z)
+{
+    const unsigned row = z >> 3, col = z & 7;
+    return row < p->k && col < p->k ? p->coef + block * p->k * p->k + row * p->k + col : NULL;
+}
+
+/* One block of one scan. luma_block is the luma block index, or SIZE_MAX for a component we drop. */
+static bool prog_block(prog_t *p, prog_comp_t *c, const prog_huff_t *dct, const prog_huff_t *act, size_t luma_block,
+                       unsigned ss, unsigned se, unsigned ah, unsigned al)
+{
+    const bool keep = luma_block != SIZE_MAX;
+    if (ss == 0) { /* DC */
+        if (ah == 0) {
+            const int t = prog_decode(p, dct);
+            if (t < 0 || t > 11) return false;
+            c->dc_pred += prog_extend(prog_bits(p, (unsigned)t), (unsigned)t);
+            if (keep) {
+                const int v = (int)((unsigned)c->dc_pred << al);
+                *prog_kept(p, luma_block, 0) = (int16_t)v;
+                if (v) p->nonzero[luma_block] |= 1;
+            }
+        } else if (prog_bits(p, 1) && keep) {
+            int16_t *dc = prog_kept(p, luma_block, 0);
+            *dc = (int16_t)(*dc | (1 << al));
+            p->nonzero[luma_block] |= 1;
+        }
+        return true;
+    }
+    if (!keep) return false; /* AC scans of a dropped component are skipped whole, never decoded */
+    uint64_t *nz = &p->nonzero[luma_block];
+    if (ah == 0) { /* AC, first pass */
+        if (p->eobrun) { --p->eobrun; return true; }
+        for (unsigned k = ss; k <= se;) {
+            const int rs = prog_decode(p, act);
+            if (rs < 0) return false;
+            const unsigned r = (unsigned)rs >> 4, s = (unsigned)rs & 15;
+            if (s == 0) {
+                if (r < 15) {
+                    p->eobrun = (1u << r) - 1 + prog_bits(p, r);
+                    break;
+                }
+                k += 16;
+                continue;
+            }
+            k += r;
+            if (k > 63) return false;
+            const unsigned z = ZIGZAG[k++];
+            const int v = (int)((unsigned)prog_extend(prog_bits(p, s), s) << al);
+            int16_t *kept = prog_kept(p, luma_block, z);
+            if (kept) *kept = (int16_t)v;
+            if (v) *nz |= (uint64_t)1 << z;
+        }
+        return true;
+    }
+    /* AC, refinement: a correction bit for each coefficient already nonzero, new ones of +-1 << al. */
+    const int bit = 1 << al;
+    unsigned k = ss;
+    if (p->eobrun == 0) {
+        while (k <= se) {
+            const int rs = prog_decode(p, act);
+            if (rs < 0) return false;
+            int r = rs >> 4, s = rs & 15;
+            if (s == 0) {
+                if (r < 15) {
+                    p->eobrun = (1u << r) + prog_bits(p, (unsigned)r);
+                    r = 64; /* the rest of this block only gets corrections */
+                }
+            } else {
+                if (s != 1) return false;
+                s = prog_bits(p, 1) ? bit : -bit;
+            }
+            while (k <= se) {
+                const unsigned z = ZIGZAG[k++];
+                if (*nz >> z & 1) {
+                    int16_t *kept = prog_kept(p, luma_block, z);
+                    if (prog_bits(p, 1) && kept && !(*kept & bit)) *kept = (int16_t)(*kept + (*kept >= 0 ? bit : -bit));
+                } else {
+                    if (r == 0) {
+                        int16_t *kept = prog_kept(p, luma_block, z);
+                        if (kept) *kept = (int16_t)s;
+                        if (s) *nz |= (uint64_t)1 << z;
+                        break;
+                    }
+                    --r;
+                }
+            }
+            if (p->eobrun) { --p->eobrun; return true; }
+        }
+        return true;
+    }
+    for (; k <= se; ++k) {
+        const unsigned z = ZIGZAG[k];
+        if (*nz >> z & 1) {
+            int16_t *kept = prog_kept(p, luma_block, z);
+            if (prog_bits(p, 1) && kept && !(*kept & bit)) *kept = (int16_t)(*kept + (*kept >= 0 ? bit : -bit));
+        }
+    }
+    --p->eobrun;
+    return true;
+}
+
+/* Bytes up to the next marker, whose code is returned (-1 at the end of the file). */
+static int prog_next_marker(prog_t *p)
+{
+    if (p->marker >= 0) {
+        const int m = p->marker;
+        p->marker = -1;
+        return m;
+    }
+    for (;;) {
+        int c = prog_byte(p);
+        if (c < 0) return -1;
+        if (c != 0xff) continue;
+        do c = prog_byte(p);
+        while (c == 0xff);
+        if (c < 0) return -1;
+        if (c != 0) return c;
+    }
+}
+
+static void prog_reset_bits(prog_t *p)
+{
+    p->bit_buf = 0;
+    p->bit_count = 0;
+    p->eobrun = 0;
+    for (unsigned i = 0; i < p->ncomp; ++i) p->comp[i].dc_pred = 0;
+}
+
+/* Restart marker between intervals: drop the leftover bits and step over it. */
+static void prog_restart(prog_t *p)
+{
+    const int m = prog_next_marker(p);
+    if (m >= 0 && (m < 0xd0 || m > 0xd7)) p->marker = m; /* not a restart: leave it for the caller */
+    prog_reset_bits(p);
+}
+
+/* Returns the marker that follows the scan, or -1/-2 for an error. */
+static int prog_scan(prog_t *p, unsigned len)
+{
+    const int ns = prog_byte(p);
+    if (ns < 1 || ns > 4 || len != 4 + 2u * (unsigned)ns) return -2;
+    prog_comp_t *sc[4];
+    const prog_huff_t *dct[4], *act[4];
+    for (int i = 0; i < ns; ++i) {
+        const int id = prog_byte(p), t = prog_byte(p);
+        if (id < 0 || t < 0 || (t >> 4) > 3 || (t & 15) > 3) return -2;
+        sc[i] = NULL;
+        for (unsigned j = 0; j < p->ncomp; ++j)
+            if (p->comp[j].id == id) sc[i] = &p->comp[j];
+        if (!sc[i]) return -2;
+        dct[i] = &p->dc[t >> 4];
+        act[i] = &p->ac[t & 15];
+    }
+    const int ss = prog_byte(p), se = prog_byte(p), a = prog_byte(p);
+    if (ss < 0 || se < 0 || a < 0 || ss > 63 || se > 63 || se < ss || (ss == 0 && se != 0) || (ss > 0 && ns != 1)) return -2;
+    const unsigned ah = (unsigned)a >> 4, al = (unsigned)a & 15;
+    if (al > 13) return -2;
+    p->marker = -1;
+    prog_reset_bits(p);
+    const bool luma_only = ns == 1 && sc[0] == &p->comp[0];
+    if (ss > 0 && !luma_only) return prog_next_marker(p); /* a colour AC scan: nothing we keep */
+    unsigned count = 0;
+    if (ns == 1) {
+        prog_comp_t *c = sc[0];
+        for (unsigned by = 0; by < c->bh; ++by)
+            for (unsigned bx = 0; bx < c->bw; ++bx) {
+                if (p->restart && count && count % p->restart == 0) prog_restart(p);
+                ++count;
+                const size_t lb = c == &p->comp[0] ? (size_t)by * p->ybw + bx : SIZE_MAX;
+                if (!prog_block(p, c, dct[0], act[0], lb, (unsigned)ss, (unsigned)se, ah, al)) return -2;
+            }
+    } else {
+        for (unsigned my = 0; my < p->mcuy; ++my)
+            for (unsigned mx = 0; mx < p->mcux; ++mx) {
+                if (p->restart && count && count % p->restart == 0) prog_restart(p);
+                ++count;
+                for (int i = 0; i < ns; ++i) {
+                    prog_comp_t *c = sc[i];
+                    for (unsigned v = 0; v < c->v; ++v)
+                        for (unsigned h = 0; h < c->h; ++h) {
+                            const size_t lb = c == &p->comp[0] ? (size_t)(my * c->v + v) * p->ybw + mx * c->h + h : SIZE_MAX;
+                            if (!prog_block(p, c, dct[i], act[i], lb, (unsigned)ss, (unsigned)se, ah, al)) return -2;
+                        }
+                }
+            }
+    }
+    return prog_next_marker(p);
+}
+
+/* Inverse DCT of the kept k x k corner, giving k x k pixels: the 8x8 picture averaged over (8/k)^2 cells. */
+static void prog_render(prog_t *p, uint8_t *out, unsigned out_w)
+{
+    const unsigned k = p->k;
+    float basis[8][8]; /* basis[x][u] = C(u) cos((2x+1) u pi / 2k) */
+    for (unsigned x = 0; x < k; ++x)
+        for (unsigned u = 0; u < k; ++u)
+            basis[x][u] = (u ? 1.0f : 0.70710678f) * cosf((float)((2 * x + 1) * u) * 3.14159265f / (float)(2 * k));
+    const uint16_t *q = p->qt[p->comp[0].tq];
+    for (unsigned by = 0; by < p->ybh; ++by)
+        for (unsigned bx = 0; bx < p->ybw; ++bx) {
+            const int16_t *c = p->coef + ((size_t)by * p->ybw + bx) * k * k;
+            float f[8][8], t[8][8];
+            for (unsigned v = 0; v < k; ++v)
+                for (unsigned u = 0; u < k; ++u) f[v][u] = (float)c[v * k + u] * q[v * 8 + u];
+            for (unsigned v = 0; v < k; ++v) /* rows: frequency u to position x */
+                for (unsigned x = 0; x < k; ++x) {
+                    float s = 0;
+                    for (unsigned u = 0; u < k; ++u) s += basis[x][u] * f[v][u];
+                    t[v][x] = s;
+                }
+            for (unsigned y = 0; y < k; ++y)
+                for (unsigned x = 0; x < k; ++x) {
+                    float s = 0;
+                    for (unsigned v = 0; v < k; ++v) s += basis[y][v] * t[v][x];
+                    const float pixel = s / 4.0f + 128.0f;
+                    out[(size_t)(by * k + y) * out_w + bx * k + x] = pixel <= 0 ? 0 : pixel >= 255 ? 255 : (uint8_t)(pixel + 0.5f);
+                }
+        }
+}
+
+image_status_t image_decode_jpeg_progressive(image_read_t read, void *ctx, unsigned orientation, bool whole,
+                                             uint8_t *gray, unsigned *width, unsigned *height)
+{
+    prog_t *p = big_alloc(sizeof(prog_t));
+    if (!p) return IMAGE_NO_MEMORY;
+    memset(p, 0, sizeof(*p));
+    p->read = read;
+    p->ctx = ctx;
+    p->marker = -1;
+    image_status_t status = IMAGE_BAD;
+    uint8_t *pixels = NULL;
+    if (prog_byte(p) != 0xff || prog_byte(p) != 0xd8) goto done;
+    bool scanned = false;
+    int m = prog_next_marker(p);
+    for (;;) {
+        if (m < 0) { status = scanned ? IMAGE_OK : IMAGE_BAD; break; } /* a cut-off file shows what it has */
+        if (m == 0xd9) { status = scanned ? IMAGE_OK : IMAGE_BAD; break; }
+        if (m == 0xd8 || (m >= 0xd0 && m <= 0xd7) || m == 0x01) { m = prog_next_marker(p); continue; }
+        const int len = prog_u16(p);
+        if (len < 2) break;
+        const unsigned n = (unsigned)len - 2;
+        if (m == 0xc2) {
+            if (p->frame) break;
+            status = prog_sof(p, n, orientation, whole);
+            if (status != IMAGE_OK) goto done;
+            status = IMAGE_BAD;
+        } else if ((m >= 0xc0 && m <= 0xcf) && m != 0xc4 && m != 0xc8 && m != 0xcc) {
+            status = IMAGE_UNSUPPORTED; /* baseline is TJpgDec's; arithmetic, lossless and 12-bit are nobody's */
+            goto done;
+        } else if (m == 0xc4) {
+            if (!prog_dht(p, n)) break;
+        } else if (m == 0xdb) {
+            if (!prog_dqt(p, n)) break;
+        } else if (m == 0xdd) {
+            const int ri = prog_u16(p);
+            if (n != 2 || ri < 0) break;
+            p->restart = (unsigned)ri;
+        } else if (m == 0xda) {
+            if (!p->frame) break;
+            m = prog_scan(p, n);
+            if (m == -2) break;
+            scanned = true;
+            continue;
+        } else if (!prog_skip(p, n)) {
+            break;
+        }
+        m = prog_next_marker(p);
+    }
+    if (status != IMAGE_OK) goto done;
+    if (width) *width = p->width;
+    if (height) *height = p->height;
+    const unsigned out_w = p->ybw * p->k, out_h = p->ybh * p->k;
+    pixels = big_alloc((size_t)out_w * out_h);
+    if (!pixels) { status = IMAGE_NO_MEMORY; goto done; }
+    prog_render(p, pixels, out_w);
+    /* The picture without the padding of partial blocks and MCUs. */
+    unsigned full_w = (p->width * p->k + 7) / 8, full_h = (p->height * p->k + 7) / 8;
+    if (!full_w) full_w = 1;
+    if (!full_h) full_h = 1;
+    for (unsigned y = 1; y < full_h; ++y) memmove(pixels + (size_t)y * full_w, pixels + (size_t)y * out_w, full_w);
+    resample(pixels, full_w, full_h, orientation, whole, gray);
+done:
+    big_free(pixels);
+    if (p) {
+        big_free(p->coef);
+        big_free(p->nonzero);
+    }
+    big_free(p);
     return status;
 }
 
