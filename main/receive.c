@@ -367,6 +367,7 @@ static struct {
     int64_t introduced_at; /* it joined the hotspot: Bluetooth is being wound down */
     int64_t ble_drop_at;   /* after the switch: when to let go of Bluetooth */
     int64_t last_heard;    /* esp_timer time of the last bytes from the phone */
+    bool ble_heard;        /* a Bluetooth visitor sent data, not just read our advertisement */
     qs_session_t *session;
 } client = {.fd = -1};
 
@@ -449,13 +450,23 @@ static void client_close(void)
     set_phase(RECEIVE_READY);
 }
 
+static void show_connected(void);
+
 static void client_begin(link_t link)
 {
     client.link = link;
     client.head_got = 0;
     client.last_heard = esp_timer_get_time();
+    client.ble_heard = false;
     qs_session_init(client.session, &callbacks);
-    set_link(link == LINK_BLE ? "BLUETOOTH" : "WI-FI");
+    /* Senders that can't read extended advertisements connect over Bluetooth just to read ours and leave:
+     * the screen changes only once a Bluetooth visitor actually talks. */
+    if (link != LINK_BLE) show_connected();
+}
+
+static void show_connected(void)
+{
+    set_link(client.link == LINK_BLE ? "BLUETOOTH" : "WI-FI");
     set_phase(RECEIVE_CONNECTED);
     update(session_fn, client.session);
 }
@@ -546,21 +557,26 @@ static void bluetooth_event(const qs_ble_event_t *e)
         }
         client.session->cb.send = qs_weave_send;
         client.session->cb.ctx = &client.weave;
-        /* The hotspot comes up now so it is ready by the time the phone is offered it. */
-        qs_hotspot_t h;
-        client.hotspot = hotspot_start(&h);
-        if (client.hotspot) {
-            struct sockaddr_in addr;
-            socklen_t addr_len = sizeof(addr);
-            if (!getsockname(listener, (struct sockaddr *)&addr, &addr_len)) {
-                h.port = ntohs(addr.sin_port);
-                qs_session_offer_hotspot(client.session, &h);
-            }
-        }
         break;
     case QS_BLE_PACKET:
         if (client.link != LINK_BLE) break; /* after the switch, or from a phone we turned away */
         client.last_heard = esp_timer_get_time();
+        if (!client.ble_heard) {
+            client.ble_heard = true;
+            show_connected();
+            /* The hotspot comes up on the first packet (not on connect: Wi-Fi starting while the sender is still
+             * discovering our GATT service can starve the Bluetooth link), well before the phone is offered it. */
+            qs_hotspot_t h;
+            client.hotspot = hotspot_start(&h);
+            if (client.hotspot) {
+                struct sockaddr_in addr;
+                socklen_t addr_len = sizeof(addr);
+                if (!getsockname(listener, (struct sockaddr *)&addr, &addr_len)) {
+                    h.port = ntohs(addr.sin_port);
+                    qs_session_offer_hotspot(client.session, &h);
+                }
+            }
+        }
         client.weave.max_packet = qs_ble_max_packet();
         if (!qs_weave_input(&client.weave, e->data, e->len)) client_close();
         break;
@@ -568,7 +584,13 @@ static void bluetooth_event(const qs_ble_event_t *e)
         if (client.link == LINK_BLE) {
             /* Gone before moving over. Mid-upgrade it may already be on the hotspot: finish moving. */
             if (client.introduced_at) qs_session_upgrade_finish(client.session);
-            else {
+            else if (!client.ble_heard) {
+                ESP_LOGI(TAG, "bluetooth visitor left without talking%s", e->len ? " (a PC?)" : "");
+                client_close();
+                /* Windows Quick Share needs classic Bluetooth or a shared Wi-Fi network to send; this board has
+                 * only Bluetooth LE, so say why its send fails instead of nothing. */
+                if (e->len) set_error("PC: NEEDS THE SAME WI-FI");
+            } else {
                 if (!client.session->error && client.session->state < QS_FINISHED)
                     client.session->error = client.weave.closed ? "PHONE CLOSED IT" : "BLUETOOTH LOST";
                 if (client.session->state < QS_FINISHED) client.session->state = QS_FAILED;

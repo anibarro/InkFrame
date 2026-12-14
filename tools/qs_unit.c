@@ -72,7 +72,12 @@ int main(void)
     hex("announce", out, qs_mdns_announce(&svc, QS_MDNS_TTL, out, sizeof(out)));
     hex("goodbye", out, qs_mdns_announce(&svc, 0, out, sizeof(out)));
     const uint8_t token[2] = {0xab, 0xcd};
-    hex("advert", out, qs_ble_advertisement("AbCd", 3, "InkFrame", salt, token, out, sizeof(out)));
+    size_t ad_len = qs_ble_advertisement("AbCd", 3, "InkFrame", salt, token, out, sizeof(out));
+    hex("advert", out, ad_len);
+    uint8_t dummy[128], header[QS_BLE_HEADER_LEN];
+    for (int i = 0; i < 128; i++) dummy[i] = (uint8_t)(i * 7);
+    if (!qs_crypto_init() || !qs_ble_header(out, ad_len, dummy, true, header)) return 1;
+    hex("header", header, sizeof(header));
     /* Queries come from stdin, one hex line each; answers go out the same way. */
     char line[2048];
     while (fgets(line, sizeof(line), stdin)) {

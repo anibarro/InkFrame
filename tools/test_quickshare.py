@@ -441,7 +441,26 @@ def test_unit_and_mdns(work):
     einfo = conn[9:9 + conn[8]]
     assert einfo[0] == (1 << 5 | 3 << 1) and einfo[1:17] == bytes(range(1, 17)) and einfo[17] == 8 and einfo[18:] == b'InkFrame'
     assert conn[9 + conn[8]:] == bytes(8)
-    assert ad[8 + n:10 + n] == bytes([0xab, 0xcd]) and len(ad) == 10 + n + 67
+    assert ad[8 + n:10 + n] == bytes([0xab, 0xcd]) and len(ad) == 10 + n
+    # The legacy advertisement header, recomputed from Nearby's definition (MurmurHash3 bloom filter, LSB first).
+    import hashlib
+    import mmh3
+
+    def bloom_add(bits, s):
+        h = mmh3.hash64(s, 0, signed=False)[0]
+        h1, h2 = h & 0xffffffff, h >> 32
+        for i in range(1, 6):
+            c = (h1 + i * h2) & 0xffffffff
+            if c >= 1 << 31:
+                c = ~(c - (1 << 32)) & 0x7fffffff
+            bits[c % 80 // 8] |= 1 << (c % 80 % 8)
+    dummy = bytes(i * 7 & 0xff for i in range(128))
+    bloom = bytearray(10)
+    bloom_add(bloom, dummy)
+    bloom_add(bloom, b'NearbySharing')
+    chain = hashlib.sha256(hashlib.sha256(dummy).digest()[:4] + ad).digest()[:4]
+    want = bytes([2 << 5 | 1 << 4 | 1]) + bytes(bloom) + chain + bytes(2)
+    assert bytes.fromhex(values['header'][0]) == want, (values['header'][0], want.hex())
     print('unit + mdns + advertisement: ok')
 
 

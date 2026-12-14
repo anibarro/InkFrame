@@ -1,4 +1,6 @@
 #include "qs_ble.h"
+#include "qs_weave.h"
+#include "esp_random.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -18,7 +20,7 @@ static const char *TAG = "qs_ble";
 
 #define QUEUE_DEPTH 96
 #define INSTANCE_EXTENDED 0 /* the full service data, as Pixels advertise it */
-#define INSTANCE_LEGACY 1   /* just the service UUID, for phones that scan only legacy advertisements */
+#define INSTANCE_LEGACY 1   /* Nearby's short header, for phones that scan only legacy advertisements */
 #define ADV_INTERVAL_MIN 160 /* 100 ms in 0.625 ms units: phones find us faster */
 #define ADV_INTERVAL_MAX 240
 
@@ -38,9 +40,12 @@ static const ble_uuid128_t FROM_US_UUID =
 static QueueHandle_t events;
 static uint8_t *advert;
 static size_t advert_len;
+static uint8_t header[QS_BLE_HEADER_LEN]; /* tells legacy scanners to read slot 0 over GATT */
 static uint16_t notify_handle;
 static volatile uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
 static volatile uint16_t mtu = 23;
+/* What this visitor did, to tell a Windows PC from a phone (see QS_BLE_DISCONNECTED). */
+static volatile bool visitor_public, visitor_read, visitor_wrote;
 static volatile bool running;
 static SemaphoreHandle_t host_done;
 
@@ -54,18 +59,25 @@ static int access_cb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt
 {
     (void)conn_handle; (void)attr_handle;
     const int which = (int)(intptr_t)arg;
-    if (which == 0 && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)
+    if (which == 0 && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        visitor_read = true;
+        ESP_LOGI(TAG, "advertisement read (offset %u, mtu %u)", (unsigned)ctxt->offset, (unsigned)mtu);
         return os_mbuf_append(ctxt->om, advert, advert_len) ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
+    }
     if (which == 1 && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         const uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+        visitor_wrote = true;
         uint8_t *data = malloc(len ? len : 1);
         uint16_t got = 0;
         if (!data || ble_hs_mbuf_to_flat(ctxt->om, data, len, &got) || got != len) { free(data); return BLE_ATT_ERR_UNLIKELY; }
+        ESP_LOGI(TAG, "write %u: %02x %02x %02x %02x %02x", (unsigned)len, len > 0 ? data[0] : 0, len > 1 ? data[1] : 0,
+                 len > 2 ? data[2] : 0, len > 3 ? data[3] : 0, len > 4 ? data[4] : 0);
         const qs_ble_event_t e = {.type = QS_BLE_PACKET, .data = data, .len = len};
         /* The phone waits for each write's answer, so a full queue only slows it down. */
         if (xQueueSend(events, &e, pdMS_TO_TICKS(20)) != pdTRUE) { free(data); return BLE_ATT_ERR_INSUFFICIENT_RES; }
         return 0;
     }
+    ESP_LOGW(TAG, "unexpected GATT op %d on %d", ctxt->op, which);
     return which == 2 ? 0 : BLE_ATT_ERR_UNLIKELY;
 }
 
@@ -104,7 +116,10 @@ static void advertise_one(int instance)
     if (instance == INSTANCE_LEGACY) {
         p.legacy_pdu = 1;
         p.scannable = 1;
-        data[n++] = 3; data[n++] = BLE_HS_ADV_TYPE_COMP_UUIDS16; data[n++] = 0xf3; data[n++] = 0xfe;
+        data[n++] = 3 + QS_BLE_HEADER_LEN; data[n++] = BLE_HS_ADV_TYPE_SVC_DATA_UUID16;
+        data[n++] = 0xf3; data[n++] = 0xfe;
+        memcpy(data + n, header, QS_BLE_HEADER_LEN);
+        n += QS_BLE_HEADER_LEN;
     } else {
         if (advert_len + 7 > sizeof(data)) return;
         data[n++] = (uint8_t)(3 + advert_len); data[n++] = BLE_HS_ADV_TYPE_SVC_DATA_UUID16;
@@ -146,14 +161,25 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         /* One phone at a time: nobody else should see us until it is gone. */
         ble_gap_ext_adv_stop(INSTANCE_EXTENDED);
         ble_gap_ext_adv_stop(INSTANCE_LEGACY);
-        ESP_LOGI(TAG, "phone connected");
+        {
+            struct ble_gap_conn_desc d;
+            visitor_read = visitor_wrote = false;
+            visitor_public = !ble_gap_conn_find(conn, &d) && d.peer_id_addr.type == BLE_ADDR_PUBLIC;
+            if (!ble_gap_conn_find(conn, &d))
+                ESP_LOGI(TAG, "phone connected (peer %02x:%02x:%02x:%02x:%02x:%02x type %d)",
+                         d.peer_id_addr.val[5], d.peer_id_addr.val[4], d.peer_id_addr.val[3], d.peer_id_addr.val[2],
+                         d.peer_id_addr.val[1], d.peer_id_addr.val[0], d.peer_id_addr.type);
+            else ESP_LOGI(TAG, "phone connected");
+        }
         post(QS_BLE_CONNECTED, NULL, 0);
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         if (event->disconnect.conn.conn_handle == conn) {
             conn = BLE_HS_CONN_HANDLE_NONE;
             ESP_LOGI(TAG, "phone disconnected (%d)", event->disconnect.reason);
-            post(QS_BLE_DISCONNECTED, NULL, 0);
+            /* A fixed address that read our advertisement and left without a word: that's how Windows behaves (it
+             * can't send over Bluetooth LE). Phones scan from random addresses and talk at once when sending. */
+            post(QS_BLE_DISCONNECTED, NULL, visitor_public && visitor_read && !visitor_wrote);
         }
         advertise();
         break;
@@ -162,6 +188,11 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         break;
     case BLE_GAP_EVENT_MTU:
         if (event->mtu.conn_handle == conn) mtu = event->mtu.value;
+        ESP_LOGI(TAG, "mtu %u", (unsigned)event->mtu.value);
+        break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        ESP_LOGI(TAG, "subscribe attr %u notify %d (reason %d)", (unsigned)event->subscribe.attr_handle,
+                 event->subscribe.cur_notify, event->subscribe.reason);
         break;
     default:
         break;
@@ -194,6 +225,9 @@ bool qs_ble_start(const uint8_t *data, size_t len)
     if (!(advert = malloc(len))) return false;
     memcpy(advert, data, len);
     advert_len = len;
+    uint8_t dummy[128];
+    esp_fill_random(dummy, sizeof(dummy));
+    if (!qs_ble_header(advert, advert_len, dummy, true, header)) return false;
     conn = BLE_HS_CONN_HANDLE_NONE;
     esp_err_t e = nimble_port_init();
     if (e) { ESP_LOGE(TAG, "nimble init: %s", esp_err_to_name(e)); return false; }

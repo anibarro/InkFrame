@@ -106,6 +106,8 @@ password=Its password
 
 (Two plain lines, the network name and then the password, work too.) The ESP32-S3 only does 2.4 GHz Wi-Fi.
 
+**Windows PCs** can send only over the home Wi-Fi: Quick Share for Windows can't send over Bluetooth LE, and with no shared network it falls back to classic Bluetooth, which the ESP32-S3 doesn't have. When a PC tries anyway, the board shows `PC: NEEDS THE SAME WI-FI`.
+
 This is Google's Quick Share protocol, written for the board from [NearDrop's protocol notes](https://github.com/grishka/NearDrop/blob/master/PROTOCOL.md) and, for Bluetooth and the move to Wi-Fi, from [rquickshare's BLE receiver notes](https://github.com/martinalderson/rquickshare/blob/feat/ble-receiver-connect-back/docs/BLE_RECEIVER_DISCOVERY.md); nothing goes through Google's servers. It accepts any phone nearby while the screen is open, without asking.
 
 The **photo frame page** has **SHOW PHOTOS** (starts the frame), **SLIDES** (how often the sleeping frame wakes up by itself to show the next photo: OFF, 1, 5, 15, 30 min, 1, 3, 12, 24 h), **PHOTOS** (how many photos are in the frame, for example 12/20) and **STATUS BAR**. With STATUS BAR on, a thin bar with the battery charge and the time is drawn along the top of each photo. Tapping PHOTOS opens a list where each photo has a switch, plus **ALL IN** and **ALL OUT**. Photos you take out are not shown by the frame, its slideshow or the next/previous taps; the PHOTOS list on the Home menu still shows all of them. The photos taken out are saved by name in `inkframe.txt` at the root of the SD card, so the choice stays with the card. New photos are in the frame by default.
@@ -132,7 +134,7 @@ Tap a setting to change it to the next value.
 
 | Setting | Values | Notes |
 | --- | --- | --- |
-| PHOTO | B+W, 4 GRAYS | Black and white uses the panel's stock refresh and gives the cleanest picture. 4 GRAYS uses the driver's grayscale mode and shows smoother tones. |
+| PHOTO | B+W, 4 GRAYS | 4 GRAYS by default. Black and white uses the panel's stock refresh and gives the cleanest picture. 4 GRAYS uses the driver's grayscale mode and shows smoother tones. |
 | FIT | FILL, WHOLE | FILL crops the photo to the square screen. WHOLE shows all of it, with white bars. |
 | VIDEO | GRAYS, DITHER | How 2-bit videos are shown. |
 | SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. The sound chip is powered only while a video with sound plays, whatever this is set to. |
@@ -166,7 +168,7 @@ tools/run_tests.sh
 
 This runs the host tests: the photo pipeline is checked against Pillow, and the `.ibv` reader and the real video player code run with address and thread sanitizers. It also runs the driver's panel safety check. You need `cc`, Python 3 with numpy and Pillow, and ffmpeg.
 
-`tools/test_quickshare.py` runs the Quick Share receiver against a simulated phone (handshake, PIN, encryption, files, rejection, a forged message, a cancelled transfer, and over a stand-in Bluetooth link: the weave socket, the move to the hotspot, staying on Bluetooth) and checks its mDNS packets and Bluetooth advertisement. It needs Python's `cryptography` and `dnspython`, and mbedTLS 4 built for the PC: set `MBEDTLS_DIR` to its source and `MBEDTLS_BUILD` to its CMake build folder, otherwise it is skipped.
+`tools/test_quickshare.py` runs the Quick Share receiver against a simulated phone (handshake, PIN, encryption, files, rejection, a forged message, a cancelled transfer, and over a stand-in Bluetooth link: the weave socket, the move to the hotspot, staying on Bluetooth) and checks its mDNS packets and Bluetooth advertisement. It needs Python's `cryptography`, `dnspython` and `mmh3`, and mbedTLS 4 built for the PC: set `MBEDTLS_DIR` to its source and `MBEDTLS_BUILD` to its CMake build folder, otherwise it is skipped.
 
 | Path | Purpose |
 | --- | --- |

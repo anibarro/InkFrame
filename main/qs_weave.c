@@ -1,5 +1,6 @@
 #include "qs_weave.h"
 #include "qs_proto.h"
+#include "psa/crypto.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -139,15 +140,6 @@ bool qs_weave_send(void *weave, const uint8_t *data, size_t len)
     return true;
 }
 
-/* Presence data a Pixel appends to its own receiver advertisement, kept as rquickshare's BLE receiver sends it
- * (the layout phones were seen to accept). */
-static const uint8_t PRESENCE[] = {
-    0x03, 0x00, 0x82, 0x3f, 0xa0, 0x17, 0xfd, 0xf1, 0x70, 0x59, 0x6e, 0x1e, 0xd3, 0x4d, 0xe0, 0x92, 0x56, 0x4d,
-    0x66, 0xd4, 0x29, 0x0f, 0x0f, 0x8f, 0x15, 0x05, 0x34, 0x7b, 0x13, 0x23, 0x01, 0xea, 0x7f, 0x92, 0xa8, 0xd8,
-    0xd4, 0x61, 0x84, 0x15, 0x05, 0x3f, 0x00, 0x00, 0x84, 0x15, 0x06, 0x2d, 0x00, 0x00, 0x84, 0x15, 0x04, 0x7f,
-    0x1f, 0x00, 0x84, 0x15, 0x07, 0x2d, 0x1f, 0x00, 0x83, 0x15, 0x01, 0x15, 0x7c,
-};
-
 size_t qs_ble_advertisement(const char endpoint_id[4], uint8_t device_type, const char *name, const uint8_t random16[16],
                             const uint8_t token[2], uint8_t *out, size_t size)
 {
@@ -155,7 +147,7 @@ size_t qs_ble_advertisement(const char endpoint_id[4], uint8_t device_type, cons
     if (name_len > 64) name_len = 64;
     const size_t info_len = 1 + 16 + 1 + name_len;
     const size_t connection_len = 1 + 3 + 4 + 1 + info_len + 8;
-    const size_t total = 1 + 3 + 4 + connection_len + 2 + sizeof(PRESENCE);
+    const size_t total = 1 + 3 + 4 + connection_len + 2;
     if (total > size) return 0;
     uint8_t *p = out;
     *p++ = 0x48; /* mediums advertisement: version 2, socket version 2 */
@@ -173,6 +165,94 @@ size_t qs_ble_advertisement(const char endpoint_id[4], uint8_t device_type, cons
     memset(p, 0, 8); p += 8; /* no classic Bluetooth address (this chip has none), no extras */
     *p++ = token[0];
     *p++ = token[1];
-    memcpy(p, PRESENCE, sizeof(PRESENCE)); p += sizeof(PRESENCE);
+    /* No extra fields. A Pixel's (L2CAP PSM + instant-connection block), copied here before, made a Galaxy Tab's
+     * send fail at once with "Can't find MAC Address": those fields promise things this board doesn't have. */
     return (size_t)(p - out);
+}
+
+/* MurmurHash3_x64_128 (Austin Appleby, public domain), seed 0, first 64 bits: what Nearby's bloom filter uses. */
+static uint64_t rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+
+static uint64_t fmix64(uint64_t k)
+{
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+    return k;
+}
+
+static uint64_t le64(const uint8_t *p, size_t n)
+{
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+
+static uint64_t murmur3_low64(const uint8_t *data, size_t len)
+{
+    const uint64_t c1 = 0x87c37b91114253d5ULL, c2 = 0x4cf5ad432745937fULL;
+    uint64_t h1 = 0, h2 = 0;
+    size_t blocks = len / 16;
+    for (size_t i = 0; i < blocks; i++) {
+        uint64_t k1 = le64(data + i * 16, 8), k2 = le64(data + i * 16 + 8, 8);
+        k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+        h1 = rotl64(h1, 27); h1 += h2; h1 = h1 * 5 + 0x52dce729;
+        k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;
+        h2 = rotl64(h2, 31); h2 += h1; h2 = h2 * 5 + 0x38495ab5;
+    }
+    const uint8_t *tail = data + blocks * 16;
+    size_t rest = len & 15;
+    if (rest > 8) {
+        uint64_t k2 = le64(tail + 8, rest - 8);
+        k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;
+    }
+    if (rest) {
+        uint64_t k1 = le64(tail, rest > 8 ? 8 : rest);
+        k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+    }
+    h1 ^= len; h2 ^= len;
+    h1 += h2; h2 += h1;
+    h1 = fmix64(h1); h2 = fmix64(h2);
+    h1 += h2;
+    return h1;
+}
+
+static void bloom_add(uint8_t filter[10], const uint8_t *s, size_t len)
+{
+    uint64_t h = murmur3_low64(s, len);
+    uint32_t h1 = (uint32_t)h, h2 = (uint32_t)(h >> 32);
+    for (uint32_t i = 1; i <= 5; i++) {
+        int32_t combined = (int32_t)(h1 + i * h2);
+        if (combined < 0) combined = ~combined;
+        unsigned bit = (unsigned)combined % 80;
+        filter[bit / 8] |= (uint8_t)(1u << (bit % 8));
+    }
+}
+
+static bool hash4(const uint8_t *data, size_t len, uint8_t out[4])
+{
+    uint8_t full[32];
+    size_t n = 0;
+    if (psa_hash_compute(PSA_ALG_SHA_256, data, len, full, sizeof(full), &n) != PSA_SUCCESS) return false;
+    memcpy(out, full, 4);
+    return true;
+}
+
+bool qs_ble_header(const uint8_t *advert, size_t advert_len, const uint8_t dummy_id[128], bool extended,
+                   uint8_t out[QS_BLE_HEADER_LEN])
+{
+    static const char SERVICE_ID[] = "NearbySharing";
+    memset(out, 0, QS_BLE_HEADER_LEN);
+    out[0] = (uint8_t)(2 << 5 | (extended ? 1 : 0) << 4 | 1); /* version 2, one slot */
+    bloom_add(out + 1, dummy_id, 128);
+    bloom_add(out + 1, (const uint8_t *)SERVICE_ID, sizeof(SERVICE_ID) - 1);
+    /* The hash chains over the slots: SHA-256(dummy), then SHA-256(previous hash + slot advertisement). */
+    uint8_t *chain = malloc(4 + advert_len);
+    if (!chain) return false;
+    bool ok = hash4(dummy_id, 128, chain);
+    memcpy(chain + 4, advert, advert_len);
+    ok = ok && hash4(chain, 4 + advert_len, out + 11);
+    free(chain);
+    /* out[15..16]: L2CAP PSM 0, we take connections over GATT. */
+    return ok;
 }
