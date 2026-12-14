@@ -134,9 +134,9 @@ Tap a setting to change it to the next value.
 
 | Setting | Values | Notes |
 | --- | --- | --- |
-| PHOTO | B+W, 4 GRAYS | 4 GRAYS by default. Black and white uses the panel's stock refresh and gives the cleanest picture. 4 GRAYS uses the driver's grayscale mode and shows smoother tones. |
+| PHOTO | B&W, GRAYS | GRAYS by default. B&W uses the panel's stock refresh and gives the cleanest picture. GRAYS uses the driver's grayscale mode and shows smoother tones. |
 | FIT | FILL, WHOLE | FILL crops the photo to the square screen. WHOLE shows all of it, with white bars. |
-| VIDEO | GRAYS, DITHER | How 2-bit videos are shown. |
+| VIDEO | GRAYS, B&W | How 2-bit videos are shown: in four grays, or as a black and white dither pattern. |
 | SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. The sound chip is powered only while a video with sound plays, whatever this is set to. |
 | AWAKE | 10 to 120 s | How long the board stays awake after the last input. |
 | TOUCH WAKE | switch | With this on, a touch wakes the board too. The touch chip stays powered during sleep, which uses more battery. |

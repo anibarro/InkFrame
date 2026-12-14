@@ -417,9 +417,9 @@ static void settings_menu(void)
         else snprintf(sound, sizeof(sound), "OFF");
         const ui_entry_t entries[] = {
             UI_SECTION("PICTURE"),
-            UI_ROW("PHOTO", s.photo_gray ? "4 GRAYS" : "B+W"),
+            UI_ROW("PHOTO", s.photo_gray ? "GRAYS" : "B&W"),
             UI_ROW("FIT", s.photo_whole ? "WHOLE" : "FILL"),
-            UI_ROW("VIDEO", s.video_dither ? "DITHER" : "GRAYS"),
+            UI_ROW("VIDEO", s.video_dither ? "B&W" : "GRAYS"),
             UI_SECTION("SYSTEM"),
             UI_ROW("SOUND", sound),
             UI_ROW("AWAKE", awake),
