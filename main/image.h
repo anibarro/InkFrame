@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Photo pipeline, independent of ESP-IDF so it runs in the host tests: baseline JPEG or PNG to a
+/* Photo pipeline, independent of ESP-IDF so it runs in the host tests: JPEG or PNG to a
  * 200x200 8-bit gray picture (0 black, 255 white), then enhanced and dithered for the panel. */
 #define IMAGE_SIZE 200
 #define IMAGE_PIXELS (IMAGE_SIZE * IMAGE_SIZE)
@@ -23,9 +23,14 @@ typedef size_t (*image_read_t)(void *ctx, uint8_t *buf, size_t len);
 unsigned image_exif_orientation(const uint8_t *data, size_t size);
 
 /* Decodes, turns upright and scales to IMAGE_SIZE square: whole letterboxes on white, otherwise the
- * picture is cropped to fill. Progressive JPEGs give IMAGE_UNSUPPORTED. */
+ * picture is cropped to fill. Baseline only (TJpgDec): progressive JPEGs give IMAGE_UNSUPPORTED. */
 image_status_t image_decode_jpeg(image_read_t read, void *ctx, unsigned orientation, bool whole,
                                  uint8_t *gray, unsigned *width, unsigned *height);
+
+/* Same for a progressive JPEG (what image_decode_jpeg refuses), from the start of the file again: the
+ * luma only, at the reduced size the panel needs, so even a large photo takes little memory. */
+image_status_t image_decode_jpeg_progressive(image_read_t read, void *ctx, unsigned orientation, bool whole,
+                                             uint8_t *gray, unsigned *width, unsigned *height);
 
 /* Same for a PNG: any colour type and bit depth, transparency laid on white. Interlaced PNGs give
  * IMAGE_PNG_UNSUPPORTED, and pictures too large for memory IMAGE_TOO_BIG. */

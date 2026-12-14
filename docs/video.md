@@ -44,7 +44,7 @@ E-paper has a small contrast range, crushes shadows and shows its grays unevenly
 python3 tools/video_convert.py --calibrate calibrate.ibv
 ```
 
-Copy `calibrate.ibv` to `/videos`, set Settings > VIDEO to 4 GRAYS, and play it. It shows a solid dark gray (rows 1 to 5) and light gray (rows 6 to 10) beside a black and white mix. The script prints each row's mix. Find the row where both halves look alike from arm's length and pass the fractions of the best dark and light rows as `--gray-levels D,L`. Do this once per board.
+Copy `calibrate.ibv` to `/videos`, set Settings > VIDEO to GRAYS, and play it. It shows a solid dark gray (rows 1 to 5) and light gray (rows 6 to 10) beside a black and white mix. The script prints each row's mix. Find the row where both halves look alike from arm's length and pass the fractions of the best dark and light rows as `--gray-levels D,L`. Do this once per board.
 
 ## Controls
 
@@ -64,7 +64,7 @@ Each video frame is one equal-sized chunk in the file: the picture in the displa
 
 - A reader task fills a ring of 20 chunks from the card, ahead of the clock.
 - A clock task shows frame *n* at its time and queues frame *n+1*'s sound half a frame later, so the audio queue stays shallow and the sound is the timing reference. After a stall it restarts the schedule instead of racing to catch up.
-- The display task takes the newest picture each 33 ms slot and drops frames it cannot show in time. With VIDEO set to 4 GRAYS, a 2-bit picture goes to the driver's grayscale view. With DITHERED, it is turned into a 4×4 ordered pattern. A 1-bit picture is copied straight to the panel.
+- The display task takes the newest picture each 33 ms slot and drops frames it cannot show in time. With VIDEO set to GRAYS, a 2-bit picture goes to the driver's grayscale view. With B&W, it is turned into a 4×4 ordered pattern. A 1-bit picture is copied straight to the panel.
 
 At 30 fps a 2-bit film takes about 240 KiB/s and a 1-bit film 210 KiB/s, so a two-hour film is 1.5 to 2 GB. The card is read at 20 MHz in 1-bit mode, several times faster than needed.
 

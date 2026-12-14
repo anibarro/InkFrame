@@ -48,7 +48,7 @@ The folders:
 | `/photos` | JPEG and PNG files (`.jpg`, `.jpeg`, `.png`), shown in name order. A 200×200 PNG made only of black, dark gray, light gray and white (0, 85, 170, 255) is shown pixel for pixel, in four grays or black and white as its shades need; InkFrame Studio saves one beside each JPEG, and when `name.png` and `name.jpg` are both there only the PNG is shown |
 | `/videos` | `.ibv` files made by `tools/video_convert.py` (see [docs/video.md](docs/video.md)) |
 
-The board decodes baseline JPEGs itself, at any size and the right way up (it reads the EXIF orientation). Progressive JPEGs, and formats like PNG or HEIC, need converting first. The prep script does that, and it also makes photos open faster:
+The board decodes JPEGs itself, baseline and progressive (WhatsApp saves its photos progressive), at any size and the right way up (it reads the EXIF orientation). Other formats like HEIC need converting first. The prep script does that, and it also makes photos open faster:
 
 ```sh
 python3 tools/photo_prep.py ~/Pictures/holiday /path/to/sdcard/photos
@@ -134,9 +134,9 @@ Tap a setting to change it to the next value.
 
 | Setting | Values | Notes |
 | --- | --- | --- |
-| PHOTO | B+W, 4 GRAYS | 4 GRAYS by default. Black and white uses the panel's stock refresh and gives the cleanest picture. 4 GRAYS uses the driver's grayscale mode and shows smoother tones. |
+| PHOTO | B&W, GRAYS | GRAYS by default. B&W uses the panel's stock refresh and gives the cleanest picture. GRAYS uses the driver's grayscale mode and shows smoother tones. |
 | FIT | FILL, WHOLE | FILL crops the photo to the square screen. WHOLE shows all of it, with white bars. |
-| VIDEO | GRAYS, DITHER | How 2-bit videos are shown. |
+| VIDEO | GRAYS, B&W | How 2-bit videos are shown: in four grays, or as a black and white dither pattern. |
 | SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. The sound chip is powered only while a video with sound plays, whatever this is set to. |
 | AWAKE | 10 to 120 s | How long the board stays awake after the last input. |
 | TOUCH WAKE | switch | With this on, a touch wakes the board too. The touch chip stays powered during sleep, which uses more battery. |

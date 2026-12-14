@@ -41,6 +41,10 @@ int main(int argc, char **argv)
     static uint8_t gray[IMAGE_PIXELS], bw[IMAGE_BW_BYTES], g2[IMAGE_GRAY_BYTES];
     unsigned w = 0, h = 0;
     image_status_t s = image_decode_jpeg(file_read, f, o, atoi(argv[2]) != 0, gray, &w, &h);
+    if (s == IMAGE_UNSUPPORTED) { /* as photo.c does: progressive, from the start again */
+        fseek(f, 0, SEEK_SET);
+        s = image_decode_jpeg_progressive(file_read, f, o, atoi(argv[2]) != 0, gray, &w, &h);
+    }
     fclose(f);
     printf("%d %u %u %u\n", s, o, w, h);
     if (s != IMAGE_OK) return 0;
@@ -126,15 +130,30 @@ with tempfile.TemporaryDirectory(prefix='image-') as tmp:
         ('small-upscale', (120, 90), 1, False, False, False),
         ('gray-source', (900, 900), 1, False, False, True),
         ('huge', (4032, 3024), 6, False, False, False),
+        # Progressive (WhatsApp saves photos this way): read by our own decoder, luma at reduced size.
+        ('prog-landscape-fill', (1600, 1200), 1, False, True, False),
+        ('prog-landscape-whole', (1600, 1200), 1, True, True, False),
+        ('prog-portrait-exif6', (1200, 1600), 6, False, True, False),
+        ('prog-exif8-whole', (1200, 900), 8, True, True, False),
+        ('prog-odd-size', (1001, 777), 1, False, True, False),
+        ('prog-small-upscale', (120, 90), 1, False, True, False),
+        ('prog-gray-source', (900, 900), 1, False, True, True),
+        ('prog-huge', (4032, 3024), 6, False, True, False),
+        ('prog-444', (800, 600), 1, False, True, False, {'subsampling': 0}),
+        ('prog-422', (800, 600), 1, False, True, False, {'subsampling': 1}),
+        ('prog-restarts', (640, 480), 1, False, True, False, {'restart_marker_blocks': 3}),
+        ('prog-restarts-rows', (1000, 700), 3, False, True, False, {'restart_marker_rows': 1}),
+        ('prog-low-quality', (1600, 1200), 1, False, True, False, {'quality': 40}),
     ]
-    for name, size, orientation, whole, progressive, gray_source in cases:
+    for name, size, orientation, whole, progressive, gray_source, *extra in cases:
         im = scene(*size)
         if gray_source:
             im = im.convert('L')
         path = tmp / f'{name}.jpg'
         exif = Image.Exif()
         exif[0x0112] = orientation
-        im.save(path, quality=92, exif=exif.tobytes(), progressive=progressive)
+        options = {'quality': 92, **(extra[0] if extra else {})}
+        im.save(path, exif=exif.tobytes(), progressive=progressive, **options)
         status, got_o, gray, bits, codes = run(path, whole)
         if status:
             fail(f'{name}: status {status}')
@@ -173,11 +192,27 @@ with tempfile.TemporaryDirectory(prefix='image-') as tmp:
     if status or error.max() > 8:
         fail(f'hard edges: status {status}, largest difference from Pillow {error.max():.0f} (wrapped around?)')
 
-    # Progressive JPEGs are refused cleanly, garbage too.
+    # Full-size progressive decode of fine detail (every scan, every refinement) matches Pillow exactly.
+    noise = tmp / 'noise.jpg'
+    Image.fromarray((np.random.RandomState(2).rand(200, 200) * 255).astype(np.uint8)).save(noise, quality=90, progressive=True)
+    status, _, gray, _, _ = run(noise, False)
+    error = np.abs(gray - np.asarray(Image.open(noise), dtype=np.float32))
+    if status or error.max() > 1:
+        fail(f'progressive noise: status {status}, largest difference from Pillow {error.max():.0f}')
+
+    # A progressive file cut off part way shows what arrived; garbage is refused.
     prog = tmp / 'prog.jpg'
     scene(640, 480).save(prog, quality=90, progressive=True)
-    if run(prog, False)[0] != 2:
-        fail('progressive JPEG should be IMAGE_UNSUPPORTED')
+    cut = tmp / 'cut.jpg'
+    cut.write_bytes(prog.read_bytes()[: prog.stat().st_size * 2 // 3])
+    if run(cut, False)[0] != 0:
+        fail('a cut-off progressive JPEG should still decode')
+    for n in range(0, prog.stat().st_size, 997):  # any truncation: no crash, no sanitizer report
+        broken = tmp / 'broken.jpg'
+        data = bytearray(prog.read_bytes())
+        data[n] ^= 0x5a
+        broken.write_bytes(bytes(data))
+        run(broken, False)
     junk = tmp / 'junk.jpg'
     junk.write_bytes(b'\xff\xd8\xff\xe0' + bytes(range(256)) * 10)
     if run(junk, False)[0] != 3:
@@ -186,4 +221,4 @@ with tempfile.TemporaryDirectory(prefix='image-') as tmp:
     empty.write_bytes(b'')
     if run(empty, False)[0] != 3:
         fail('empty file should be IMAGE_BAD')
-print('PASS: JPEG decode, EXIF orientation, fill and fit, dithering, and refusals match Pillow')
+print('PASS: JPEG decode (baseline and progressive), EXIF orientation, fill and fit, dithering, and refusals match Pillow')
