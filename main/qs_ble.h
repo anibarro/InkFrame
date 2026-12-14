@@ -10,7 +10,7 @@
 typedef enum {
     QS_BLE_CONNECTED,    /* a phone connected */
     QS_BLE_PACKET,       /* it wrote a weave packet: data (free it), len */
-    QS_BLE_DISCONNECTED, /* it is gone; advertising again */
+    QS_BLE_DISCONNECTED, /* it is gone; advertising again. len 1: it looked like a Windows PC (see qs_ble.c) */
 } qs_ble_event_type_t;
 
 typedef struct {

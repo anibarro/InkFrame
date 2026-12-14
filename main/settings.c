@@ -6,7 +6,7 @@
 #define VERSION 3 /* 1 had no sound level and 2 no status bar; both still load, with the defaults */
 
 static settings_t current = {
-    .slideshow_minutes = 0, .photo_gray = false, .photo_whole = false, .touch_wake = false,
+    .slideshow_minutes = 0, .photo_gray = true, .photo_whole = false, .touch_wake = false,
     .video_dither = false, .awake_seconds = 20, .sound = 3, .photo_status = false,
 };
 

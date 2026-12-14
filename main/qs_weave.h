@@ -50,3 +50,11 @@ bool qs_weave_send(void *weave, const uint8_t *data, size_t len);
  * metadata-key hash (random is fine); token two random bytes. Returns the length, 0 if out is too small. */
 size_t qs_ble_advertisement(const char endpoint_id[4], uint8_t device_type, const char *name, const uint8_t random16[16],
                             const uint8_t token[2], uint8_t *out, size_t size);
+
+#define QS_BLE_HEADER_LEN 17
+/* The short (legacy) 0xFEF3 service data: Nearby's version 2 advertisement header. It tells a scanner that
+ * can't read extended advertisements which services we offer (a bloom filter of "NearbySharing" and a random
+ * decoy id) and to connect and read the full advertisement from the GATT "slot 0" characteristic.
+ * dummy_id is 128 random bytes; extended says whether the full advertisement is also advertised. */
+bool qs_ble_header(const uint8_t *advert, size_t advert_len, const uint8_t dummy_id[128], bool extended,
+                   uint8_t out[QS_BLE_HEADER_LEN]);
