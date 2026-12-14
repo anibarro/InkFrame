@@ -153,7 +153,7 @@ The touch panel reports coordinates in its own orientation. Open **SETTINGS > TO
 
 - While a photo is shown, the ESP32-S3 is in deep sleep, the panel supply and sound chip are off, and only the battery latch is held. The e-paper keeps the picture with no power.
 - The sound chip is off from start-up and is powered only for the length of a video with sound.
-- Wi-Fi and Bluetooth are never started, so the radio uses no power.
+- Wi-Fi and Bluetooth are enabled only while "receive" is active.
 - **TURN OFF** releases the battery latch, so on battery the board is fully off (see above).
 - The board wakes on BOOT (GPIO0), PWR (GPIO18), touch INT (GPIO21, only with TOUCH WAKE on), and the slideshow timer.
 - The photo that was on screen is remembered in RTC memory across deep sleep.
