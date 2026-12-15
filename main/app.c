@@ -10,6 +10,8 @@
 #include "touch.h"
 #include "ui.h"
 #include "video_player.h"
+#include "ws154_pins.h"
+#include "driver/gpio.h"
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -41,7 +43,7 @@ static void fail_and_restart(void)
 }
 
 /* The photo on the panel stays; the board wakes on a button, touch if enabled, or the slideshow timer. */
-static void sleep_now(void)
+static void __attribute__((noreturn)) sleep_now(void)
 {
     const settings_t *s = settings_get();
     screen_close();
@@ -176,6 +178,14 @@ static void photo_frame(step_t step, bool sleep_at_once)
     }
 }
 
+/* SLEEP seconds passed with no input in a menu: the board shows the photo frame's photo and sleeps. */
+static void idle_sleep(void) __attribute__((noreturn));
+static void idle_sleep(void)
+{
+    photo_frame(STEP_SHOW, true);
+    sleep_now(); /* not reached: photo_frame sleeps at once */
+}
+
 /* PHOTOS: RECEIVE (photos from a phone with Quick Share), then every photo on the card. */
 static void choose_photo(void)
 {
@@ -191,11 +201,12 @@ static void choose_photo(void)
         const int found = focus[0] ? storage_find(&photos, focus) : -1;
         unsigned selected = found < 0 ? 0 : (unsigned)found + 1;
         const int choice = ui_list("PHOTOS", entries, (unsigned)photos.count + 1, &selected, UI_FOOTER_BACK, "BACK",
-                                   settings_get()->awake_seconds * 3000);
+                                   settings_get()->awake_seconds * 1000);
         if (choice > 0) remember(photos.names[choice - 1]);
         free(entries);
         storage_free(&photos);
         if (choice == UI_FAILED) fail_and_restart();
+        if (choice == UI_TIMEOUT) idle_sleep();
         if (choice > 0) { photo_frame(STEP_SHOW, false); return; }
         if (choice < 0) return;
         /* RECEIVE: afterwards the list opens on the last photo that came in. */
@@ -353,11 +364,11 @@ static void pick_frame_photos(void)
     }
     storage_free(&left_out);
     unsigned selected = 2;
-    bool changed = false;
+    bool changed = false, idle = false;
     for (;;) {
-        const int choice = ui_list("FRAME PHOTOS", entries, count, &selected, UI_FOOTER_BACK, "BACK", settings_get()->awake_seconds * 3000);
+        const int choice = ui_list("FRAME PHOTOS", entries, count, &selected, UI_FOOTER_BACK, "BACK", settings_get()->awake_seconds * 1000);
         if (choice == UI_FAILED) fail_and_restart();
-        if (choice < 0) break;
+        if (choice < 0) { idle = choice == UI_TIMEOUT; break; }
         changed = true;
         if (choice < 2) for (size_t i = 0; i < photos.count; ++i) in_frame[i] = entries[i + 2].on = choice == 0;
         else in_frame[choice - 2] = entries[choice].on = !entries[choice].on;
@@ -365,6 +376,7 @@ static void pick_frame_photos(void)
     if (changed && !storage_frame_save(&photos, in_frame) &&
         !ui_notice("CANNOT SAVE", "THE SD CARD IS READ ONLY", "OR FULL", 10000)) fail_and_restart();
     free(entries); free(in_frame); storage_free(&photos);
+    if (idle) idle_sleep();
 }
 
 static void frame_menu(void)
@@ -385,12 +397,12 @@ static void frame_menu(void)
             UI_ROW("PHOTOS", photos_text),
             UI_SWITCH("STATUS BAR", s.photo_status),
         };
-        const int choice = ui_list("PHOTO FRAME", entries, 4, &selected, UI_FOOTER_BACK, "BACK", s.awake_seconds * 3000);
+        const int choice = ui_list("PHOTO FRAME", entries, 4, &selected, UI_FOOTER_BACK, "BACK", s.awake_seconds * 1000);
         if (choice == UI_FAILED) fail_and_restart();
-        if (choice == UI_TIMEOUT) { photo_frame(STEP_SHOW, true); return; }
+        if (choice == UI_TIMEOUT) idle_sleep();
         if (choice < 0) return;
         switch (choice) {
-        case 0: photo_frame(STEP_SHOW, false); return;
+        case 0: idle_sleep(); /* SHOW PHOTOS: the frame shows its photo and sleeps right away */
         case 1: {
             size_t i = 0;
             while (i < sizeof(slideshow_steps) / sizeof(slideshow_steps[0]) && slideshow_steps[i] != s.slideshow_minutes) ++i;
@@ -422,15 +434,16 @@ static void settings_menu(void)
             UI_ROW("VIDEO", s.video_dither ? "B&W" : "GRAYS"),
             UI_SECTION("SYSTEM"),
             UI_ROW("SOUND", sound),
-            UI_ROW("AWAKE", awake),
+            UI_ROW("SLEEP", awake),
             UI_SWITCH("TOUCH WAKE", s.touch_wake),
             UI_SECTION("TOOLS"),
             UI_ROW("TIME", clock_text),
             UI_GO("TOUCH TEST", UI_ICON_NONE),
         };
         const unsigned count = sizeof(entries) / sizeof(entries[0]);
-        const int choice = ui_list("SETTINGS", entries, count, &selected, UI_FOOTER_BACK, "BACK", s.awake_seconds * 3000);
+        const int choice = ui_list("SETTINGS", entries, count, &selected, UI_FOOTER_BACK, "BACK", s.awake_seconds * 1000);
         if (choice == UI_FAILED) fail_and_restart();
+        if (choice == UI_TIMEOUT) idle_sleep();
         if (choice < 0) return;
         switch (choice) {
         case 1: s.photo_gray = !s.photo_gray; break;
@@ -465,7 +478,7 @@ static void home(void)
         };
         ui_show_status(true);
         const int choice = ui_list("INKFRAME", items, 4, &selected, UI_FOOTER_DANGER, "TURN OFF",
-                                   settings_get()->awake_seconds * 3000);
+                                   settings_get()->awake_seconds * 1000);
         ui_show_status(false);
         input_wait_release();
         switch (choice) {
@@ -476,23 +489,46 @@ static void home(void)
             break;
         case 0: frame_menu(); break;
         case 1: choose_photo(); break;
-        case 2: if (!video_player_select()) fail_and_restart(); break;
+        case 2: {
+            bool idle = false;
+            if (!video_player_select(&idle)) fail_and_restart();
+            if (idle) idle_sleep();
+            break;
+        }
         case 3: settings_menu(); break;
         case UI_FOOTER: power_off(); break;
         }
     }
 }
 
+/* A button woke the board. Both buttons are the shortcut to the menu, but the second one often lands
+ * after the chip woke, and input only reports a pair that is pressed while it runs. So watch the
+ * buttons for a moment: true if both are down together, false as soon as both are up. */
+extern uint32_t inkframe_wake_both; /* rtc_wake_stub_buttons.c */
+
+static bool both_buttons_on_wake(void)
+{
+    for (int64_t end = esp_timer_get_time() + 400000; esp_timer_get_time() < end; vTaskDelay(pdMS_TO_TICKS(10))) {
+        const bool boot = gpio_get_level(WS154_BTN_BOOT) == 0, pwr = gpio_get_level(WS154_BTN_PWR) == 0;
+        if (boot && pwr) return true;
+        if (!boot && !pwr) return false;
+    }
+    return false;
+}
+
 void app_main(void)
 {
     settings_load();
-    const board_wake_t wake = board_init(true);
+    board_wake_t wake = board_init(true);
     if (rtc.magic != RTC_MAGIC) memset(&rtc, 0, sizeof(rtc));
     rtc.current[sizeof(rtc.current) - 1] = 0;
     clock_init();
     esp_err_t error = input_start();
     if (!error) error = touch_start();
     if (error) ESP_LOGE(TAG, "input: %s", esp_err_to_name(error));
+    if ((wake == WAKE_BOOT || wake == WAKE_PWR) && (inkframe_wake_both || both_buttons_on_wake())) wake = WAKE_BOTH;
+    ESP_LOGI(TAG, "wake %d, both seen by stub %u", wake, (unsigned)inkframe_wake_both);
+    if (wake == WAKE_BOTH) input_wait_release(); /* the menu opens; the photo on the panel stays until then */
     switch (wake) {
     case WAKE_TIMER: photo_frame(STEP_NEXT, true); break;
     case WAKE_BOOT: photo_frame(STEP_NEXT, false); break;

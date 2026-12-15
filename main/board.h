@@ -9,7 +9,8 @@
 #define BOARD_TP_INT 21
 #define BOARD_TOUCH_ADDR 0x38
 
-typedef enum { WAKE_COLD, WAKE_TIMER, WAKE_BOOT, WAKE_PWR, WAKE_TOUCH } board_wake_t;
+/* WAKE_BOTH: BOOT and PWR were both down when the chip woke (the shortcut to the menu). */
+typedef enum { WAKE_COLD, WAKE_TIMER, WAKE_BOOT, WAKE_PWR, WAKE_TOUCH, WAKE_BOTH } board_wake_t;
 
 /* Battery latch, releases the deep-sleep holds, codec rail (it also powers the I2C pull-ups), the
  * I2C bus and the touch supply. Returns why the chip started. */

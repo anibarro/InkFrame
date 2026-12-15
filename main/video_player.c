@@ -37,8 +37,6 @@ static const char *TAG = "video";
 #define SEEK_SMALL_S 10
 #define SEEK_LARGE_S 60
 #define OSD_US 1500000
-/* Paused this long without input: playback ends so the board can go back to sleep. */
-#define PAUSE_IDLE_US (5 * 60 * 1000000LL)
 
 /* ---- Streaming: a reader task fills a ring from the card, a clock task paces everything. ---- */
 
@@ -221,7 +219,7 @@ static unsigned convert(const video_header_t *h, uint8_t *panel, const uint8_t *
     return video_copy_rows(snapshot, h->height, top, panel, prior);
 }
 
-typedef enum { END_BACK, END_FINISHED, END_ERROR } end_t;
+typedef enum { END_BACK, END_FINISHED, END_ERROR, END_IDLE } end_t;
 
 /* Starts a one-picture run at `start` and waits for it; the picture ends up in P.published. */
 static bool still_frame(uint32_t start)
@@ -291,7 +289,9 @@ static end_t play(const char *title, bool gray)
             }
         }
         if (leave) break;
-        if (paused && now0 - last_input > PAUSE_IDLE_US) break;
+        /* Paused for the SLEEP time without input: playback ends so the board can go to sleep. A playing
+         * video never times out. */
+        if (paused && now0 - last_input > (int64_t)settings_get()->awake_seconds * 1000000) { result = END_IDLE; break; }
         if (seek || toggle) {
             const uint32_t current = atomic_load(&P.position);
             int64_t target = current;
@@ -406,8 +406,9 @@ static void close_video(void)
     P.ring = P.published = NULL;
 }
 
-bool video_player_select(void)
+bool video_player_select(bool *idle)
 {
+    *idle = false;
     if (storage_mount()) return ui_notice("CARD ERROR", "CANNOT READ SD CARD", "", 10000);
     static const char *const exts[] = {".ibv"};
     file_list_t videos;
@@ -422,8 +423,9 @@ bool video_player_select(void)
     bool ok = true;
     while (ok) {
         const int choice = ui_menu("VIDEOS", items, (unsigned)videos.count, &selected,
-                                   settings_get()->awake_seconds * 1000 * 3);
+                                   settings_get()->awake_seconds * 1000);
         if (choice == UI_FAILED) { ok = false; break; }
+        if (choice == UI_TIMEOUT) { *idle = true; break; }
         if (choice < 0) break;
         const char *name = videos.names[choice];
         if (!open_video(name)) {
@@ -447,6 +449,7 @@ bool video_player_select(void)
         board_audio_stop(); /* the sound chip is only powered while a video plays */
         if (end == END_FINISHED && (unsigned)choice + 1 < videos.count) selected = (unsigned)choice + 1;
         if (screen_failed()) { ok = false; break; }
+        if (end == END_IDLE) { *idle = true; break; }
         if (end == END_ERROR) ok = ui_notice("VIDEO ERROR", "PLAYBACK STOPPED", "CHECK CARD AND FILE", 10000);
     }
     board_audio_stop();

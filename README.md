@@ -68,7 +68,7 @@ A photo stays on screen with the board in deep sleep. Pressing a button wakes it
 | Previous photo | PWR | Tap the left half, or swipe right |
 | Open the menu | Both buttons together, or hold PWR | Long press |
 
-Pressing BOOT or PWR while the board is asleep also steps to the next or previous photo. After the **AWAKE** time with no input (20 seconds by default), the board goes back to sleep and the photo stays on screen.
+Pressing BOOT or PWR while the board is asleep also steps to the next or previous photo. After the **SLEEP** time with no input (20 seconds by default), the board goes back to sleep and the photo stays on screen. Pressing both buttons to wake it opens the menu.
 
 With **SLIDES** turned on (photo frame page), the board wakes up by itself at that interval, shows the next photo, and goes straight back to sleep.
 
@@ -110,7 +110,7 @@ password=Its password
 
 This is Google's Quick Share protocol, written for the board from [NearDrop's protocol notes](https://github.com/grishka/NearDrop/blob/master/PROTOCOL.md) and, for Bluetooth and the move to Wi-Fi, from [rquickshare's BLE receiver notes](https://github.com/martinalderson/rquickshare/blob/feat/ble-receiver-connect-back/docs/BLE_RECEIVER_DISCOVERY.md); nothing goes through Google's servers. It accepts any phone nearby while the screen is open, without asking.
 
-The **photo frame page** has **SHOW PHOTOS** (starts the frame), **SLIDES** (how often the sleeping frame wakes up by itself to show the next photo: OFF, 1, 5, 15, 30 min, 1, 3, 12, 24 h), **PHOTOS** (how many photos are in the frame, for example 12/20) and **STATUS BAR**. With STATUS BAR on, a thin bar with the battery charge and the time is drawn along the top of each photo. Tapping PHOTOS opens a list where each photo has a switch, plus **ALL IN** and **ALL OUT**. Photos you take out are not shown by the frame, its slideshow or the next/previous taps; the PHOTOS list on the Home menu still shows all of them. The photos taken out are saved by name in `inkframe.txt` at the root of the SD card, so the choice stays with the card. New photos are in the frame by default.
+The **photo frame page** has **SHOW PHOTOS** (shows the frame's photo and goes to sleep right away), **SLIDES** (how often the sleeping frame wakes up by itself to show the next photo: OFF, 1, 5, 15, 30 min, 1, 3, 12, 24 h), **PHOTOS** (how many photos are in the frame, for example 12/20) and **STATUS BAR**. With STATUS BAR on, a thin bar with the battery charge and the time is drawn along the top of each photo. Tapping PHOTOS opens a list where each photo has a switch, plus **ALL IN** and **ALL OUT**. Photos you take out are not shown by the frame, its slideshow or the next/previous taps; the PHOTOS list on the Home menu still shows all of them. The photos taken out are saved by name in `inkframe.txt` at the root of the SD card, so the choice stays with the card. New photos are in the frame by default.
 
 <img src="docs/screenshots/set-time.png" width="240" alt="Set time screen">
 
@@ -138,7 +138,7 @@ Tap a setting to change it to the next value.
 | FIT | FILL, WHOLE | FILL crops the photo to the square screen. WHOLE shows all of it, with white bars. |
 | VIDEO | GRAYS, B&W | How 2-bit videos are shown: in four grays, or as a black and white dither pattern. |
 | SOUND | OFF, 1 to 5 | Video sound level, 6 dB a step; 3 by default. The sound chip is powered only while a video with sound plays, whatever this is set to. |
-| AWAKE | 10 to 120 s | How long the board stays awake after the last input. |
+| SLEEP | 10 to 120 s | How long the board waits with no input before it goes to sleep, on any screen. A playing video never times out; a paused one does. |
 | TOUCH WAKE | switch | With this on, a touch wakes the board too. The touch chip stays powered during sleep, which uses more battery. |
 | TIME | | Opens the Set Time screen for the board's clock chip (see below). |
 | TOUCH TEST | | Shows where taps land, to check the touch orientation. Tap BACK to leave. |

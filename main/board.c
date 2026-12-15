@@ -27,6 +27,8 @@ static board_wake_t wake_cause(void)
     const uint32_t causes = esp_sleep_get_wakeup_causes();
     if (causes & (1u << ESP_SLEEP_WAKEUP_EXT1)) {
         const uint64_t pins = esp_sleep_get_ext1_wakeup_status();
+        const uint64_t both = (1ULL << WS154_BTN_BOOT) | (1ULL << WS154_BTN_PWR);
+        if ((pins & both) == both) return WAKE_BOTH;
         if (pins & (1ULL << WS154_BTN_PWR)) return WAKE_PWR;
         if (pins & (1ULL << BOARD_TP_INT)) return WAKE_TOUCH;
         return WAKE_BOOT;
